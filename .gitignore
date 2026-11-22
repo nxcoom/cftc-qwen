@@ -17,3 +17,5 @@ core
 core.*
 *.log
 *.tmp
+__pycache__/
+*.pyc

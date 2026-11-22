@@ -1,4 +1,10 @@
-#include "common.h"
+#include "edge_h2.h"
+#include "net.h"
+#include "fair.h"
+#include "log.h"
+#include <stdatomic.h>
+#include <arpa/inet.h>
+#include <linux/tcp.h>
 #include "capnp_minimal.h"
 #include "control_stream.h"
 #include "json_helper.h"
@@ -17,13 +23,28 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
-#define STREAM_QUEUE_HIGH (4 * 1024 * 1024)
-#define STREAM_QUEUE_LOW (1024 * 1024)
-#define EDGE_QUEUE_DRAIN_LIMIT (256 * 1024)
-#define TLS_QUEUE_HIGH (4 * 1024 * 1024)
-#define RECONNECT_BACKOFF_MAX 30
+#define STREAM_QUEUE_HIGH (16 * 1024 * 1024)
+#define STREAM_QUEUE_LOW (4 * 1024 * 1024)
+#define STREAM_EDGE_QUEUE_HIGH (256 * 1024)
+#define STREAM_QUEUE_GLOBAL_HIGH (8 * 1024 * 1024)
+#define EDGE_QUEUE_DRAIN_LIMIT (16 * 1024)
+#define TLS_QUEUE_HIGH (64 * 1024)
+#define TLS_QUEUE_LOW (16 * 1024)
+#define WS_BUFFER_SIZE (256 * 1024)
+#define MAX_POLL_FDS 1025
+#define RECONNECT_BACKOFF_MAX 5
+#define PING_INTERVAL_MS 5000
+#define PING_TIMEOUT_MS 10000
+#define REGISTER_TIMEOUT_MS 15000
+#define ORIGIN_BUFFER_LIMIT (64 * 1024)
+#define CONTROL_BUFFER_LIMIT (64 * 1024)
+#define CONFIG_BUFFER_LIMIT (128 * 1024)
+#define MAX_STREAMS 1024
 
 typedef enum {
     STREAM_NEW,
@@ -38,7 +59,6 @@ typedef enum {
 static const char *const DEFAULT_FEATURES[] = {"allow_remote_config"};
 
 static volatile sig_atomic_t g_shutdown_requested = 0;
-
 static void handle_shutdown_signal(int signo) {
     (void)signo;
     g_shutdown_requested = 1;
@@ -51,7 +71,8 @@ typedef struct out_chunk {
     size_t len;
     size_t off;
     int eof;
-    stream_t *owner;
+    int32_t stream_id;
+    struct out_chunk *next;
 } out_chunk_t;
 
 typedef struct q_chunk {
@@ -71,33 +92,67 @@ typedef struct {
 struct stream {
     int32_t id;
     stream_kind_t kind;
-    h2_header_t headers[MAX_HEADERS];
+    h2_header_t *headers;
+    size_t header_capacity;
     size_t header_count;
     int origin_fd;
+    net_dial_t *dial;
+    resolver_t *resolver;
+    int client_eof;
+    int origin_write_closed;
     int response_started;
     int eof_sent;
     int origin_headers_done;
     int edge_eof_pending;
     int edge_data_inflight;
+    size_t edge_inflight_bytes;
+    int reset_pending;
     int http_is_ws;
     int http_has_content_length;
     size_t http_content_length;
     size_t http_body_sent;
     int http_status;
+    char status_text[8];
     size_t h2_unconsumed;
-    uint8_t ws_in[BUF_SIZE * 4];
+    uint8_t *ws_in;
+    size_t ws_in_capacity;
     size_t ws_in_len;
     vless_stream_t vless;
     byte_queue_t to_origin;
     byte_queue_t to_edge;
-    uint8_t origin_in[BUF_SIZE * 4];
+    uint8_t *origin_in;
+    size_t origin_in_capacity;
     size_t origin_in_len;
-    uint8_t ctrl_in[BUF_SIZE * 4];
+    uint8_t *ctrl_in;
+    size_t ctrl_in_capacity;
     size_t ctrl_in_len;
-    uint8_t config_in[BUF_SIZE * 8];
+    uint8_t *config_in;
+    size_t config_in_capacity;
     size_t config_in_len;
     struct stream *next;
 };
+
+typedef struct {
+    tunnel_token_t token;
+    tunnel_options_t options;
+    SSL_CTX *tls_context;
+    edge_addr_t edges[MAX_EDGE_ADDRS];
+    unsigned edge_in_use[MAX_EDGE_ADDRS];
+    size_t edge_count;
+    uint8_t client_id[16];
+    pthread_mutex_t routes_lock;
+    fair_group_t fair;
+    route_t routes[MAX_ROUTES];
+    size_t route_count;
+    int config_version;
+    atomic_uint network_generation;
+    atomic_int fatal_error;
+} tunnel_runtime_t;
+
+typedef struct {
+    tunnel_runtime_t *runtime;
+    unsigned index;
+} worker_arg_t;
 
 typedef struct {
     SSL *ssl;
@@ -116,6 +171,25 @@ typedef struct {
     int registered;
     int unregister_acked;
     int stopping;
+    tunnel_runtime_t *runtime;
+    unsigned conn_index;
+    resolver_t resolver;
+    out_chunk_t *pending_data;
+    size_t stream_count;
+    unsigned attempt;
+    int64_t register_deadline;
+    int64_t next_ping;
+    int64_t ping_deadline;
+    int64_t last_stats;
+    uint8_t ping_data[8];
+    int ping_pending;
+    int draining;
+    int32_t send_cursor;
+    int32_t receive_cursor;
+    int fair_wait[2];
+    int ssl_read_pending;
+    short ssl_read_want;
+    short ssl_write_want;
 } h2_ctx_t;
 
 static void queue_clear(byte_queue_t *q) {
@@ -145,6 +219,52 @@ static int queue_append(byte_queue_t *q, const uint8_t *data, size_t len, int da
     else q->head = c;
     q->tail = c;
     q->bytes += len;
+    return 0;
+}
+
+static size_t total_edge_queue_bytes(const h2_ctx_t *ctx) {
+    size_t total = ctx->tls_out.bytes;
+    for (const stream_t *s = ctx->streams; s; s = s->next) total += s->to_edge.bytes;
+    for (const out_chunk_t *c = ctx->pending_data; c; c = c->next) total += c->len - c->off;
+    return total;
+}
+
+static int edge_backpressure_active(const h2_ctx_t *ctx) {
+    return ctx->tls_out.bytes >= TLS_QUEUE_LOW || (ctx->tls_out.head && ctx->ssl_write_want);
+}
+
+/* Reserve framing overhead before recv(), including VLESS UDP length bytes.
+ * Queue fullness is backpressure, not an error on a healthy large transfer. */
+static size_t origin_read_capacity(const h2_ctx_t *ctx, const stream_t *s, size_t global_room) {
+    /* TLS congestion must not disable reads for every origin: a large flow
+     * with a prefilled queue could otherwise refill TLS on each POLLOUT and
+     * prevent new small responses from ever entering the fair scheduler.
+     * Per-stream and aggregate limits already bound this read-ahead. */
+    if (s->to_edge.bytes >= STREAM_EDGE_QUEUE_HIGH) return 0;
+    size_t room = STREAM_EDGE_QUEUE_HIGH - s->to_edge.bytes;
+    if (room > global_room) room = global_room;
+    if (room <= 16) return 0;
+    room -= 16;
+    return room < BUF_SIZE ? room : BUF_SIZE;
+}
+
+static int send_ready(const h2_ctx_t *ctx, const stream_t *s) {
+    if (s->reset_pending || s->edge_data_inflight || !s->to_edge.bytes) return 0;
+    return nghttp2_session_get_remote_window_size(ctx->session) > 0 &&
+           nghttp2_session_get_stream_remote_window_size(ctx->session, s->id) > 0;
+}
+
+static int receive_ready(const stream_t *s) {
+    return !s->reset_pending && s->h2_unconsumed && s->to_origin.bytes < STREAM_QUEUE_LOW;
+}
+
+static int has_stream_edge_work(const h2_ctx_t *ctx) {
+    for (const stream_t *s = ctx->streams; s; s = s->next) {
+        if (!ctx->fair_wait[FAIR_SEND] && !edge_backpressure_active(ctx) && send_ready(ctx, s)) return 1;
+        if (!ctx->fair_wait[FAIR_RECEIVE] && receive_ready(s)) return 1;
+        if (!s->reset_pending && !s->edge_data_inflight && !s->to_edge.head &&
+            s->edge_eof_pending && !s->eof_sent && !edge_backpressure_active(ctx)) return 1;
+    }
     return 0;
 }
 
@@ -194,13 +314,42 @@ static stream_t *find_stream(h2_ctx_t *ctx, int32_t id) {
 }
 
 static stream_t *add_stream(h2_ctx_t *ctx, int32_t id) {
+    if (ctx->stream_count >= MAX_STREAMS) return NULL;
     stream_t *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->id = id;
     s->origin_fd = -1;
+    s->resolver = &ctx->resolver;
     s->next = ctx->streams;
     ctx->streams = s;
+    ctx->stream_count++;
     return s;
+}
+
+static void free_pending_data(h2_ctx_t *ctx, int32_t stream_id) {
+    out_chunk_t **pp = &ctx->pending_data;
+    while (*pp) {
+        out_chunk_t *c = *pp;
+        if (stream_id == 0 || c->stream_id == stream_id) {
+            *pp = c->next;
+            free(c->data);
+            free(c);
+        } else pp = &c->next;
+    }
+}
+
+static void destroy_stream(stream_t *s) {
+    if (s->origin_fd >= 0) close(s->origin_fd);
+    net_dial_destroy(s->dial);
+    queue_clear(&s->to_origin);
+    queue_clear(&s->to_edge);
+    free(s->headers);
+    free(s->ws_in);
+    free(s->origin_in);
+    free(s->ctrl_in);
+    free(s->config_in);
+    free(s->vless.in);
+    free(s);
 }
 
 static void remove_stream(h2_ctx_t *ctx, int32_t id) {
@@ -209,10 +358,8 @@ static void remove_stream(h2_ctx_t *ctx, int32_t id) {
         stream_t *s = *pp;
         if (s->id == id) {
             *pp = s->next;
-            if (s->origin_fd >= 0) close(s->origin_fd);
-            queue_clear(&s->to_origin);
-            queue_clear(&s->to_edge);
-            free(s);
+            destroy_stream(s);
+            ctx->stream_count--;
             return;
         }
         pp = &s->next;
@@ -223,21 +370,18 @@ static void clear_streams(h2_ctx_t *ctx) {
     stream_t *s = ctx->streams;
     while (s) {
         stream_t *next = s->next;
-        if (s->origin_fd >= 0) close(s->origin_fd);
-        queue_clear(&s->to_origin);
-        queue_clear(&s->to_edge);
-        free(s);
+        destroy_stream(s);
         s = next;
     }
     ctx->streams = NULL;
+    ctx->stream_count = 0;
 }
 
 static ssize_t data_read_cb(nghttp2_session *session, int32_t stream_id, uint8_t *buf,
                             size_t length, uint32_t *data_flags, nghttp2_data_source *source,
                             void *user_data) {
     (void)session;
-    (void)stream_id;
-    (void)user_data;
+    h2_ctx_t *ctx = user_data;
     out_chunk_t *c = source->ptr;
     size_t left = c->len - c->off;
     if (left > length) left = length;
@@ -246,11 +390,26 @@ static ssize_t data_read_cb(nghttp2_session *session, int32_t stream_id, uint8_t
     if (c->off == c->len) {
         *data_flags |= NGHTTP2_DATA_FLAG_EOF;
         if (!c->eof) *data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
-        if (c->owner) c->owner->edge_data_inflight = 0;
+        stream_t *owner = find_stream(ctx, stream_id);
+        if (owner) owner->edge_inflight_bytes = 0;
+        out_chunk_t **pp = &ctx->pending_data;
+        while (*pp && *pp != c) pp = &(*pp)->next;
+        if (*pp) *pp = c->next;
         free(c->data);
         free(c);
     }
     return (ssize_t)left;
+}
+
+/* nghttp2 still owns the DATA item when its provider reaches EOF. A new
+ * provider may only be submitted after the frame-send callback. */
+static int on_frame_send_cb(nghttp2_session *session, const nghttp2_frame *frame, void *arg) {
+    (void)session;
+    if (frame->hd.type == NGHTTP2_DATA) {
+        stream_t *s = find_stream(arg, frame->hd.stream_id);
+        if (s && !s->edge_inflight_bytes) s->edge_data_inflight = 0;
+    }
+    return 0;
 }
 
 static int submit_data_owned(h2_ctx_t *ctx, int32_t stream_id, const uint8_t *data, size_t len,
@@ -267,15 +426,18 @@ static int submit_data_owned(h2_ctx_t *ctx, int32_t stream_id, const uint8_t *da
     }
     c->len = len;
     c->eof = eof;
-    c->owner = owner;
+    c->stream_id = stream_id;
     nghttp2_data_provider prd = {.source.ptr = c, .read_callback = data_read_cb};
-    int rv = nghttp2_submit_data(ctx->session, NGHTTP2_FLAG_NONE, stream_id, &prd);
+    int rv = nghttp2_submit_data(ctx->session, eof ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE,
+                                stream_id, &prd);
     if (rv != 0) {
         free(c->data);
         free(c);
         return -1;
     }
-    if (owner) owner->edge_data_inflight = 1;
+    if (owner) { owner->edge_data_inflight = 1; owner->edge_inflight_bytes = len; }
+    c->next = ctx->pending_data;
+    ctx->pending_data = c;
     return 0;
 }
 
@@ -285,8 +447,8 @@ static int submit_data(h2_ctx_t *ctx, int32_t stream_id, const uint8_t *data, si
 
 static int submit_status_response_data(h2_ctx_t *ctx, stream_t *s, int status, const uint8_t *data,
                                        size_t len, int eof) {
-    char st[8];
-    snprintf(st, sizeof(st), "%d", status);
+    char *st = s->status_text;
+    snprintf(st, sizeof(s->status_text), "%d", status);
     nghttp2_nv nva[] = {nv_lit(":status", st)};
     if (!s->response_started) {
         int end_stream = eof && len == 0;
@@ -323,8 +485,9 @@ static int send_response(h2_ctx_t *ctx, stream_t *s, int status, nghttp2_nv *ext
 
 static int maybe_consume_stream(h2_ctx_t *ctx, stream_t *s, int force) {
     if (!s->h2_unconsumed) return 0;
-    if (!force && s->to_origin.bytes >= STREAM_QUEUE_LOW) return 0;
-    int rv = nghttp2_session_consume(ctx->session, s->id, s->h2_unconsumed);
+    /* Business receive credit is returned by the byte-fair scheduler. */
+    if (!force) return 0;
+    int rv = nghttp2_session_consume_stream(ctx->session, s->id, s->h2_unconsumed);
     if (rv != 0) return -1;
     s->h2_unconsumed = 0;
     return 0;
@@ -339,8 +502,8 @@ static int build_h2_headers_from_http(stream_t *s, char *headers, int ws_mode, n
     sscanf(headers, "HTTP/%*s %d", &status);
     if (ws_mode && status == 101) status = 200;
 
-    char st[8];
-    snprintf(st, sizeof(st), "%d", status);
+    char *st = s->status_text;
+    snprintf(st, sizeof(s->status_text), "%d", status);
     size_t n = 0;
     nva[n++] = nv_lit(":status", st);
 
@@ -545,7 +708,7 @@ static int apply_remote_config(h2_ctx_t *ctx, const uint8_t *data, size_t len, i
             if (parse_service_url(service, &r) == 0) {
                 if (next_count < ctx->route_capacity) {
                     next[next_count++] = r;
-                    fprintf(stderr, "remote route: %s -> http://%s:%s\n", r.domain, r.host,
+                    LOG_INFO("remote route: %s -> http://%s:%s\n", r.domain, r.host,
                             r.port);
                 }
             }
@@ -553,10 +716,20 @@ static int apply_remote_config(h2_ctx_t *ctx, const uint8_t *data, size_t len, i
         p = obj_end;
     }
 
+    pthread_mutex_lock(&ctx->runtime->routes_lock);
+    if (version < ctx->runtime->config_version) {
+        if (version_out) *version_out = ctx->runtime->config_version;
+        pthread_mutex_unlock(&ctx->runtime->routes_lock);
+        return 0;
+    }
+    memcpy(ctx->runtime->routes, next, next_count * sizeof(next[0]));
+    ctx->runtime->route_count = next_count;
+    ctx->runtime->config_version = version;
+    pthread_mutex_unlock(&ctx->runtime->routes_lock);
     memcpy(ctx->routes, next, next_count * sizeof(next[0]));
     ctx->route_count = next_count;
     ctx->config_version = version;
-    fprintf(stderr, "applied remote config version=%d routes=%zu\n", version, next_count);
+    LOG_INFO("applied remote config version=%d routes=%zu\n", version, next_count);
     return 0;
 }
 
@@ -631,7 +804,7 @@ static int encode_ws_binary(const uint8_t *data, size_t len, uint8_t **out, size
 }
 
 static int send_ws_binary_h2(h2_ctx_t *ctx, stream_t *s, const uint8_t *data, size_t len) {
-    (void)ctx;
+    if (s->to_edge.bytes + len + 10 > STREAM_QUEUE_HIGH) return -1;
     uint8_t *fr = NULL;
     size_t fr_len = 0;
     if (encode_ws_binary(data, len, &fr, &fr_len) != 0) return -1;
@@ -656,7 +829,69 @@ static int enqueue_origin_adapter(void *user_data, const uint8_t *data, size_t l
     return queue_append(&s->to_origin, data, len, datagram);
 }
 
+static int connect_origin_adapter(void *user_data, const char *host, const char *port, int socktype) {
+    stream_t *s = user_data;
+    if (s->dial || s->origin_fd >= 0) return -1;
+    s->dial = net_dial_start(s->resolver, host, port, socktype, 15000);
+    return s->dial ? 0 : -1;
+}
+
+static void fail_stream(h2_ctx_t *ctx, stream_t *s) {
+    if (s->reset_pending) return;
+    s->reset_pending = 1;
+    if (s->origin_fd >= 0) close(s->origin_fd);
+    s->origin_fd = -1;
+    net_dial_destroy(s->dial);
+    s->dial = NULL;
+    queue_clear(&s->to_origin);
+    queue_clear(&s->to_edge);
+    maybe_consume_stream(ctx, s, 1);
+    nghttp2_submit_rst_stream(ctx->session, NGHTTP2_FLAG_NONE, s->id, NGHTTP2_CONNECT_ERROR);
+}
+
+static void enforce_edge_budget(h2_ctx_t *ctx) {
+    size_t origin_bytes = 0;
+    for (stream_t *s = ctx->streams; s; s = s->next) origin_bytes += s->to_origin.bytes;
+    while (origin_bytes >= STREAM_QUEUE_GLOBAL_HIGH - BUF_SIZE) {
+        stream_t *largest = NULL;
+        for (stream_t *s = ctx->streams; s; s = s->next)
+            if (!s->reset_pending && s->to_origin.bytes &&
+                (!largest || s->to_origin.bytes > largest->to_origin.bytes)) largest = s;
+        if (!largest) break;
+        LOG_INFO("conn=%u stream=%d reset under aggregate origin queue pressure queued=%zu",
+                 ctx->conn_index, largest->id, largest->to_origin.bytes);
+        origin_bytes -= largest->to_origin.bytes;
+        fail_stream(ctx, largest);
+    }
+    /* Keep memory bounded without globally suspending every healthy origin.
+     * Only under aggregate overload, shed the largest queued flow. Prefer
+     * flows whose peer has stopped granting a stream receive window. */
+    while (total_edge_queue_bytes(ctx) >= STREAM_QUEUE_GLOBAL_HIGH - BUF_SIZE - 16) {
+        stream_t *largest = NULL;
+        int largest_blocked = 0;
+        for (stream_t *s = ctx->streams; s; s = s->next) {
+            size_t weight = s->to_edge.bytes + s->edge_inflight_bytes;
+            if (!weight || s->reset_pending || s->kind == STREAM_CONTROL || s->kind == STREAM_CONFIG_UPDATE) continue;
+            int blocked = nghttp2_session_get_stream_remote_window_size(ctx->session, s->id) <= 0;
+            if (!largest || blocked > largest_blocked ||
+                (blocked == largest_blocked && weight > largest->to_edge.bytes + largest->edge_inflight_bytes)) {
+                largest = s;
+                largest_blocked = blocked;
+            }
+        }
+        if (!largest) break;
+        LOG_INFO("conn=%u stream=%d reset under aggregate queue pressure queued=%zu",
+                 ctx->conn_index, largest->id, largest->to_edge.bytes);
+        fail_stream(ctx, largest);
+    }
+}
+
 static int start_stream(h2_ctx_t *ctx, stream_t *s) {
+    pthread_mutex_lock(&ctx->runtime->routes_lock);
+    ctx->route_count = ctx->runtime->route_count;
+    ctx->config_version = ctx->runtime->config_version;
+    memcpy(ctx->routes, ctx->runtime->routes, ctx->route_count * sizeof(route_t));
+    pthread_mutex_unlock(&ctx->runtime->routes_lock);
     char *internal = header_value(s->headers, s->header_count, HEADER_UPGRADE);
     char *host = header_value(s->headers, s->header_count, ":authority");
     if (!host) host = header_value(s->headers, s->header_count, "host");
@@ -676,21 +911,21 @@ static int start_stream(h2_ctx_t *ctx, stream_t *s) {
                                .feature_count = sizeof(DEFAULT_FEATURES) / sizeof(DEFAULT_FEATURES[0]),
                                .compression_quality = 0,
                                .replace_existing = false,
-                               .num_previous_attempts = 0};
+                               .num_previous_attempts = (uint8_t)(ctx->attempt > 255 ? 255 : ctx->attempt)};
         uint8_t reg[8192];
         size_t reg_len = 0;
-        if (control_stream_encode_register(&auth, ctx->token.tunnel_id, 16, 0, &opts, reg,
+        if (control_stream_encode_register(&auth, ctx->token.tunnel_id, 16, (uint8_t)ctx->conn_index, &opts, reg,
                                            sizeof(reg), &reg_len) != 0) {
-            fprintf(stderr, "failed to encode registration RPC\n");
+            LOG_ERROR("failed to encode registration RPC\n");
             return -1;
         }
-        fprintf(stderr, "control stream: sending registration (%zu bytes)\n", reg_len);
+        LOG_INFO("control stream: sending registration (%zu bytes)\n", reg_len);
         return submit_data(ctx, s->id, reg, reg_len, 0);
     }
 
     if (internal && strcasecmp(internal, "update-configuration") == 0) {
         s->kind = STREAM_CONFIG_UPDATE;
-        fprintf(stderr, "configuration update stream %d opened\n", s->id);
+        LOG_DEBUG("configuration update stream %d opened\n", s->id);
         return send_response(ctx, s, 200, NULL, 0, 0);
     }
 
@@ -713,7 +948,7 @@ static int start_stream(h2_ctx_t *ctx, stream_t *s) {
                                   nv_lit("upgrade", "websocket"),
                                   nv_lit("sec-websocket-accept", accept)};
             s->kind = STREAM_VLESS;
-            fprintf(stderr, "vless path stream %d: /%s\n", s->id, ctx->vless_path);
+            LOG_DEBUG("vless path stream %d: /%s\n", s->id, ctx->vless_path);
             return send_response(ctx, s, 200, extra, 3, 0);
         }
 
@@ -730,32 +965,28 @@ static int start_stream(h2_ctx_t *ctx, stream_t *s) {
                 s->kind = STREAM_REJECT;
                 return send_response(ctx, s, 404, NULL, 0, 1);
             }
-            s->origin_fd = tcp_connect_host(ws_host, ws_port);
-            if (s->origin_fd < 0) {
+            if (connect_origin_adapter(s, ws_host, ws_port, SOCK_STREAM) != 0) {
                 s->kind = STREAM_REJECT;
                 return send_response(ctx, s, 502, NULL, 0, 1);
             }
-            set_nonblock(s->origin_fd, true);
             char accept[128];
             websocket_accept(key, accept, sizeof(accept));
             nghttp2_nv extra[] = {nv_lit("connection", "Upgrade"),
                                   nv_lit("upgrade", "websocket"),
                                   nv_lit("sec-websocket-accept", accept)};
             s->kind = STREAM_WS;
-            fprintf(stderr, "websockify path stream %d: /%s -> %s:%s\n", s->id,
+            LOG_DEBUG("websockify path stream %d: /%s -> %s:%s\n", s->id,
                     ctx->websockify_path, ws_host, ws_port);
             return send_response(ctx, s, 200, extra, 3, 0);
         }
 
-        s->origin_fd = tcp_connect_host(hr->host, hr->port);
-        if (s->origin_fd < 0) {
+        if (connect_origin_adapter(s, hr->host, hr->port, SOCK_STREAM) != 0) {
             s->kind = STREAM_REJECT;
             return send_response(ctx, s, 502, NULL, 0, 1);
         }
-        set_nonblock(s->origin_fd, true);
         s->kind = STREAM_HTTP;
         s->http_is_ws = ws_mode;
-        fprintf(stderr, "http stream %d%s: %s -> %s:%s\n", s->id, ws_mode ? " websocket" : "",
+        LOG_DEBUG("http stream %d%s: %s -> %s:%s\n", s->id, ws_mode ? " websocket" : "",
                 hr->domain, hr->host, hr->port);
         if (send_http_origin_request(s, ws_mode) != 0) {
             s->kind = STREAM_REJECT;
@@ -778,7 +1009,8 @@ static int on_begin_headers_cb(nghttp2_session *session, const nghttp2_frame *fr
     (void)session;
     h2_ctx_t *ctx = user_data;
     if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
-        if (!find_stream(ctx, frame->hd.stream_id)) add_stream(ctx, frame->hd.stream_id);
+        if (!find_stream(ctx, frame->hd.stream_id) && !add_stream(ctx, frame->hd.stream_id))
+            nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id, NGHTTP2_REFUSED_STREAM);
     }
     return 0;
 }
@@ -790,7 +1022,16 @@ static int on_header_cb(nghttp2_session *session, const nghttp2_frame *frame, co
     (void)flags;
     h2_ctx_t *ctx = user_data;
     stream_t *s = find_stream(ctx, frame->hd.stream_id);
-    if (!s || s->header_count >= MAX_HEADERS) return 0;
+    if (!s) return 0;
+    if (s->header_count >= MAX_HEADERS || namelen >= sizeof(((h2_header_t *)0)->name) ||
+        valuelen >= sizeof(((h2_header_t *)0)->value)) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    if (s->header_count == s->header_capacity) {
+        size_t capacity = s->header_capacity ? s->header_capacity * 2 : 8;
+        h2_header_t *headers = realloc(s->headers, capacity * sizeof(*headers));
+        if (!headers) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        s->headers = headers;
+        s->header_capacity = capacity;
+    }
     snprintf(s->headers[s->header_count].name, sizeof(s->headers[s->header_count].name), "%.*s",
              (int)namelen, name);
     snprintf(s->headers[s->header_count].value, sizeof(s->headers[s->header_count].value), "%.*s",
@@ -804,7 +1045,29 @@ static int on_frame_recv_cb(nghttp2_session *session, const nghttp2_frame *frame
     h2_ctx_t *ctx = user_data;
     if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
         stream_t *s = find_stream(ctx, frame->hd.stream_id);
-        if (s) start_stream(ctx, s);
+        if (s) {
+            if (start_stream(ctx, s) != 0) fail_stream(ctx, s);
+            free(s->headers);
+            s->headers = NULL;
+            s->header_count = s->header_capacity = 0;
+        }
+    }
+    if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
+        stream_t *s = find_stream(ctx, frame->hd.stream_id);
+        if (s) s->client_eof = 1;
+        if (s && s->kind == STREAM_CONTROL && !ctx->unregister_acked) ctx->stopping = 1;
+    }
+    if (frame->hd.type == NGHTTP2_GOAWAY) {
+        LOG_INFO("conn=%u received GOAWAY error=%u", ctx->conn_index, frame->goaway.error_code);
+        ctx->stopping = 1;
+    }
+    if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK) &&
+        ctx->ping_pending && !memcmp(ctx->ping_data, frame->ping.opaque_data, 8)) {
+        LOG_DEBUG("conn=%u ping ACK rtt_ms=%lld", ctx->conn_index,
+                  (long long)(monotonic_ms() - (ctx->ping_deadline - PING_TIMEOUT_MS)));
+        ctx->ping_pending = 0;
+        ctx->next_ping = monotonic_ms() + PING_INTERVAL_MS;
     }
     return 0;
 }
@@ -815,10 +1078,12 @@ static int on_stream_close_cb(nghttp2_session *session, int32_t stream_id, uint3
     h2_ctx_t *ctx = user_data;
     stream_t *s = find_stream(ctx, stream_id);
     if (s && s->kind != STREAM_CONFIG_UPDATE) {
-        fprintf(stderr, "stream %d closed by edge error=%u kind=%d to_origin=%zu to_edge=%zu inflight=%d\n",
+        LOG_DEBUG("stream %d closed by edge error=%u kind=%d to_origin=%zu to_edge=%zu inflight=%d\n",
                 stream_id, error_code, s->kind, s->to_origin.bytes, s->to_edge.bytes,
                 s->edge_data_inflight);
     }
+    if (stream_id == ctx->control_stream_id && !ctx->unregister_acked) ctx->stopping = 1;
+    free_pending_data(ctx, stream_id);
     remove_stream(ctx, stream_id);
     return 0;
 }
@@ -828,62 +1093,71 @@ static int on_data_chunk_recv_cb(nghttp2_session *session, uint8_t flags, int32_
     (void)session;
     (void)flags;
     h2_ctx_t *ctx = user_data;
+    /* Returning connection credit must not depend on one origin draining its
+     * queue. Only that stream's WINDOW_UPDATE is withheld by backpressure. */
+    if (nghttp2_session_consume_connection(session, len) != 0) return NGHTTP2_ERR_CALLBACK_FAILURE;
     stream_t *s = find_stream(ctx, stream_id);
     if (!s) return 0;
+    if (s->reset_pending) {
+        nghttp2_session_consume_stream(session, stream_id, len);
+        return 0;
+    }
     if (s->kind == STREAM_CONTROL) {
-        if (s->ctrl_in_len + len > sizeof(s->ctrl_in)) {
+        if (buffer_append(&s->ctrl_in, &s->ctrl_in_len, &s->ctrl_in_capacity, CONTROL_BUFFER_LIMIT, data, len) != 0) {
             s->ctrl_in_len = 0;
-            nghttp2_session_consume(ctx->session, stream_id, len);
+            nghttp2_session_consume_stream(ctx->session, stream_id, len);
             return 0;
         }
-        memcpy(s->ctrl_in + s->ctrl_in_len, data, len);
-        s->ctrl_in_len += len;
-        nghttp2_session_consume(ctx->session, stream_id, len);
+        nghttp2_session_consume_stream(ctx->session, stream_id, len);
         for (;;) {
             size_t msg = capnp_wire_message_size(s->ctrl_in, s->ctrl_in_len);
             if (!msg) break;
             registration_result_t rr;
             if (control_stream_decode_response(s->ctrl_in, msg, &rr) == 0) {
                 if (rr.is_bootstrap) {
-                    fprintf(stderr, "control stream: bootstrap acknowledged\n");
+                    LOG_INFO("control stream: bootstrap acknowledged\n");
                 } else if (rr.success) {
                     if (rr.unregister_ack) {
                         ctx->unregister_acked = 1;
-                        fprintf(stderr, "unregistered tunnel connection\n");
+                        LOG_INFO("unregistered tunnel connection\n");
                     } else {
                         ctx->registered = 1;
-                        fprintf(stderr, "registered: uuid=%s location=%s remote=%d\n", rr.uuid,
+                        LOG_INFO("conn=%u registered location=%s", ctx->conn_index, rr.location);
+                        LOG_INFO("registered: uuid=%s location=%s remote=%d\n", rr.uuid,
                                 rr.location, rr.tunnel_is_remote);
                     }
                 } else {
-                    fprintf(stderr, "registration error: %s retry=%d\n", rr.error, rr.should_retry);
+                    LOG_ERROR("conn=%u registration error: %s retry=%d", ctx->conn_index, rr.error, rr.should_retry);
+                    ctx->stopping = 1;
+                    if (!rr.should_retry && !strstr(rr.error, "EDUPCONN") &&
+                        !strstr(rr.error, "Duplicate") && !strstr(rr.error, "duplicate"))
+                        atomic_store(&ctx->runtime->fatal_error, 1);
                 }
             }
             memmove(s->ctrl_in, s->ctrl_in + msg, s->ctrl_in_len - msg);
             s->ctrl_in_len -= msg;
         }
-    } else if (s->kind == STREAM_HTTP && s->origin_fd >= 0) {
+    } else if (s->kind == STREAM_HTTP && (s->origin_fd >= 0 || s->dial)) {
         s->h2_unconsumed += len;
         if (s->to_origin.bytes + len > STREAM_QUEUE_HIGH) {
-            fprintf(stderr, "stream %d origin queue overflow: queued=%zu incoming=%zu\n", s->id,
+            LOG_DEBUG("stream %d origin queue overflow: queued=%zu incoming=%zu\n", s->id,
                     s->to_origin.bytes, len);
-            close(s->origin_fd);
-            s->origin_fd = -1;
-            maybe_consume_stream(ctx, s, 1);
+            fail_stream(ctx, s);
         } else {
-            queue_append(&s->to_origin, data, len, 0);
+            if (queue_append(&s->to_origin, data, len, 0) != 0) {
+                fail_stream(ctx, s);
+                return 0;
+            }
             maybe_consume_stream(ctx, s, 0);
         }
     } else if (s->kind == STREAM_CONFIG_UPDATE) {
-        if (s->config_in_len + len > sizeof(s->config_in)) {
-            fprintf(stderr, "configuration update too large; dropping buffer\n");
+        if (buffer_append(&s->config_in, &s->config_in_len, &s->config_in_capacity, CONFIG_BUFFER_LIMIT, data, len) != 0) {
+            LOG_INFO("configuration update too large; dropping buffer\n");
             s->config_in_len = 0;
-            nghttp2_session_consume(ctx->session, stream_id, len);
+            nghttp2_session_consume_stream(ctx->session, stream_id, len);
             return 0;
         }
-        memcpy(s->config_in + s->config_in_len, data, len);
-        s->config_in_len += len;
-        nghttp2_session_consume(ctx->session, stream_id, len);
+        nghttp2_session_consume_stream(ctx->session, stream_id, len);
         if (flags & NGHTTP2_FLAG_END_STREAM) {
             int version = 0;
             char err[256] = {0};
@@ -901,55 +1175,86 @@ static int on_data_chunk_recv_cb(nghttp2_session *session, uint8_t flags, int32_
         }
     } else if (s->kind == STREAM_WS || s->kind == STREAM_VLESS) {
         s->h2_unconsumed += len;
-        if (s->ws_in_len + len > sizeof(s->ws_in)) {
-            s->ws_in_len = 0;
+        if ((s->kind == STREAM_WS || s->vless.header_done) && s->origin_fd < 0 && !s->dial) {
             maybe_consume_stream(ctx, s, 1);
             return 0;
         }
-        memcpy(s->ws_in + s->ws_in_len, data, len);
-        s->ws_in_len += len;
+        if (buffer_append(&s->ws_in, &s->ws_in_len, &s->ws_in_capacity, WS_BUFFER_SIZE, data, len) != 0) {
+            LOG_DEBUG("stream %d websocket frame buffer overflow: buffered=%zu incoming=%zu\n",
+                    s->id, s->ws_in_len, len);
+            s->ws_in_len = 0;
+            if (s->origin_fd >= 0) {
+                close(s->origin_fd);
+                s->origin_fd = -1;
+            }
+            fail_stream(ctx, s);
+            return 0;
+        }
         for (;;) {
-            uint8_t plain[BUF_SIZE];
+            uint8_t *plain = malloc(WS_BUFFER_SIZE);
+            if (!plain) { fail_stream(ctx, s); return 0; }
             size_t used = 0;
             int opcode = 0;
-            ssize_t n = ws_read_frame(s->ws_in, s->ws_in_len, &used, plain, sizeof(plain), &opcode);
-            if (n == 0) break;
-            if (n < 0 || opcode == 0x8) {
-                if (s->origin_fd >= 0) {
-                    close(s->origin_fd);
-                    s->origin_fd = -1;
-                }
+            ssize_t n = ws_read_frame(s->ws_in, s->ws_in_len, &used, plain, WS_BUFFER_SIZE, &opcode);
+            if (n == 0 && used == 0) {
+                free(plain);
                 break;
             }
+            if (n < 0 || opcode == 0x8) {
+                if (n < 0) fail_stream(ctx, s);
+                else {
+                    if (s->origin_fd >= 0) close(s->origin_fd);
+                    s->origin_fd = -1;
+                    net_dial_destroy(s->dial); s->dial = NULL;
+                    queue_clear(&s->to_origin);
+                    const uint8_t close_frame[] = {0x88, 0};
+                    if (queue_append(&s->to_edge, close_frame, sizeof(close_frame), 0) != 0) fail_stream(ctx, s);
+                    s->edge_eof_pending = 1;
+                }
+                s->ws_in_len = 0;
+                free(plain);
+                break;
+            }
+            if (opcode == 0x9) {
+                uint8_t *pong = NULL;
+                size_t pong_len;
+                if (n > 125 || encode_ws_binary(plain, (size_t)n, &pong, &pong_len) != 0) {
+                    free(plain); fail_stream(ctx, s); break;
+                }
+                pong[0] = 0x8a;
+                if (queue_append(&s->to_edge, pong, pong_len, 0) != 0) fail_stream(ctx, s);
+                free(pong);
+            }
             if (opcode == 0x2 || opcode == 0x1 || opcode == 0x0) {
-                if (s->kind == STREAM_WS && s->origin_fd >= 0) {
+                if (s->kind == STREAM_WS && (s->origin_fd >= 0 || s->dial)) {
                     if (s->to_origin.bytes + (size_t)n > STREAM_QUEUE_HIGH ||
                         queue_append(&s->to_origin, plain, (size_t)n, 0) != 0) {
-                        fprintf(stderr, "stream %d websocket origin queue overflow: queued=%zu incoming=%zd\n",
+                        LOG_DEBUG("stream %d websocket origin queue overflow: queued=%zu incoming=%zd\n",
                                 s->id, s->to_origin.bytes, n);
-                        close(s->origin_fd);
-                        s->origin_fd = -1;
+                        fail_stream(ctx, s);
+                        s->ws_in_len = 0;
+                        free(plain);
                         break;
                     }
                 } else if (s->kind == STREAM_VLESS) {
                     ws_send_ctx_t ws_ctx = {.ctx = ctx, .stream = s};
                     if (vless_handle_client_data(&s->vless, s->id, plain, (size_t)n,
-                                                 &s->origin_fd, enqueue_origin_adapter, s,
+                                                 connect_origin_adapter, enqueue_origin_adapter, s,
                                                  send_ws_binary_adapter, &ws_ctx) != 0) {
-                        if (s->origin_fd >= 0) {
-                            close(s->origin_fd);
-                            s->origin_fd = -1;
-                        }
+                        fail_stream(ctx, s);
+                        s->ws_in_len = 0;
+                        free(plain);
                         break;
                     }
                 }
             }
             memmove(s->ws_in, s->ws_in + used, s->ws_in_len - used);
             s->ws_in_len -= used;
+            free(plain);
         }
         maybe_consume_stream(ctx, s, 0);
     } else {
-        nghttp2_session_consume(ctx->session, stream_id, len);
+        nghttp2_session_consume_stream(ctx->session, stream_id, len);
     }
     return 0;
 }
@@ -961,9 +1266,13 @@ static int flush_tls_out(h2_ctx_t *ctx) {
         int n = SSL_write(ctx->ssl, c->data + c->off, (int)left);
         if (n <= 0) {
             int e = SSL_get_error(ctx->ssl, n);
-            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return 0;
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                ctx->ssl_write_want = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+                return 0;
+            }
             return -1;
         }
+        ctx->ssl_write_want = 0;
         queue_consume_head(&ctx->tls_out, (size_t)n);
     }
     return 0;
@@ -971,50 +1280,122 @@ static int flush_tls_out(h2_ctx_t *ctx) {
 
 static int send_pending(h2_ctx_t *ctx) {
     const uint8_t *data;
+    if (ctx->tls_out.bytes) {
+        if (flush_tls_out(ctx) != 0) return -1;
+        if (ctx->tls_out.bytes >= TLS_QUEUE_LOW) return 0;
+    }
     for (;;) {
+        if (ctx->tls_out.bytes >= TLS_QUEUE_LOW) break;
+        if (ctx->tls_out.bytes + (BUF_SIZE * 2) > TLS_QUEUE_HIGH) {
+            if (flush_tls_out(ctx) != 0) return -1;
+            if (ctx->tls_out.bytes + (BUF_SIZE * 2) > TLS_QUEUE_HIGH) break;
+        }
         ssize_t len = nghttp2_session_mem_send(ctx->session, &data);
         if (len < 0) return -1;
         if (len == 0) break;
-        if (ctx->tls_out.bytes + (size_t)len > TLS_QUEUE_HIGH) return -1;
+        if (ctx->tls_out.bytes + (size_t)len > TLS_QUEUE_HIGH) {
+            LOG_ERROR("TLS output backpressure: queued=%zu pending=%zd\n",
+                    ctx->tls_out.bytes, len);
+            return -1;
+        }
         if (queue_append(&ctx->tls_out, data, (size_t)len, 0) != 0) return -1;
-        if (ctx->tls_out.bytes >= TLS_QUEUE_HIGH / 2) {
+        if (ctx->tls_out.bytes >= TLS_QUEUE_LOW) {
             if (flush_tls_out(ctx) != 0) return -1;
-            if (ctx->tls_out.bytes >= TLS_QUEUE_HIGH / 2) break;
+            if (ctx->tls_out.bytes >= TLS_QUEUE_LOW) break;
         }
     }
     return flush_tls_out(ctx);
 }
 
+/* Cursors are IDs, never pointers: asynchronous resets can destroy streams. */
+static stream_t *next_fair_stream(h2_ctx_t *ctx, int direction) {
+    int32_t cursor = direction == FAIR_SEND ? ctx->send_cursor : ctx->receive_cursor;
+    stream_t *after = NULL, *first = NULL;
+    for (stream_t *s = ctx->streams; s; s = s->next) {
+        if (!(direction == FAIR_SEND ? send_ready(ctx, s) : receive_ready(s))) continue;
+        if (!first || s->id < first->id) first = s;
+        if (s->id > cursor && (!after || s->id < after->id)) after = s;
+    }
+    return after ? after : first;
+}
+
+static void publish_fair_work(h2_ctx_t *ctx, int direction) {
+    if (!ctx->runtime) return;
+    unsigned count = 0;
+    if (direction != FAIR_SEND || !edge_backpressure_active(ctx))
+        for (stream_t *s = ctx->streams; s; s = s->next)
+            count += direction == FAIR_SEND ? send_ready(ctx, s) : receive_ready(s);
+    fair_group_update(&ctx->runtime->fair, direction, ctx->conn_index, count);
+}
+
+static int take_fair_credit(h2_ctx_t *ctx, int direction, size_t bytes) {
+    if (!ctx->runtime) return 1;
+    int ok = fair_group_take(&ctx->runtime->fair, direction, ctx->conn_index, bytes);
+    ctx->fair_wait[direction] = !ok;
+    return ok;
+}
+
+static int drain_receive_credit(h2_ctx_t *ctx) {
+    publish_fair_work(ctx, FAIR_RECEIVE);
+    for (size_t issued = 0; issued < EDGE_QUEUE_DRAIN_LIMIT;) {
+        stream_t *s = next_fair_stream(ctx, FAIR_RECEIVE);
+        if (!s) break;
+        size_t n = s->h2_unconsumed < FAIR_QUANTUM ? s->h2_unconsumed : FAIR_QUANTUM;
+        if (!take_fair_credit(ctx, FAIR_RECEIVE, n)) break;
+        if (nghttp2_session_consume_stream(ctx->session, s->id, n) != 0) return -1;
+        s->h2_unconsumed -= n;
+        ctx->receive_cursor = s->id;
+        issued += n;
+        publish_fair_work(ctx, FAIR_RECEIVE);
+    }
+    return 0;
+}
+
 static int drain_edge_queues(h2_ctx_t *ctx) {
-    size_t submitted = 0;
-    for (stream_t *s = ctx->streams; s && submitted < EDGE_QUEUE_DRAIN_LIMIT; s = s->next) {
-        while (!s->edge_data_inflight && s->to_edge.head && submitted < EDGE_QUEUE_DRAIN_LIMIT) {
-            q_chunk_t *c = s->to_edge.head;
-            size_t left = c->len - c->off;
-            if (left > BUF_SIZE) left = BUF_SIZE;
-            if (submit_data_owned(ctx, s->id, c->data + c->off, left, 0, s) != 0) {
-                fprintf(stderr, "dropping edge queue for closed stream %d\n", s->id);
-                queue_clear(&s->to_edge);
-                s->edge_eof_pending = 0;
-                if (s->origin_fd >= 0) {
-                    close(s->origin_fd);
-                    s->origin_fd = -1;
-                }
-                break;
-            }
-            queue_consume_head(&s->to_edge, left);
-            submitted += left;
+    /* Flush control frames before granting business DATA. Only a bounded
+     * quantum is submitted at a time, independent of peer priority hints. */
+    if (send_pending(ctx) != 0) return -1;
+    publish_fair_work(ctx, FAIR_SEND);
+    for (size_t submitted = 0; submitted < EDGE_QUEUE_DRAIN_LIMIT && !edge_backpressure_active(ctx);) {
+        stream_t *s = next_fair_stream(ctx, FAIR_SEND);
+        if (!s) break;
+        size_t n = s->to_edge.bytes < FAIR_QUANTUM ? s->to_edge.bytes : FAIR_QUANTUM;
+        int32_t window = nghttp2_session_get_stream_remote_window_size(ctx->session, s->id);
+        int32_t conn_window = nghttp2_session_get_remote_window_size(ctx->session);
+        if (window > conn_window) window = conn_window;
+        if (n > (size_t)window) n = (size_t)window;
+        if (!take_fair_credit(ctx, FAIR_SEND, n)) break;
+        uint8_t data[FAIR_QUANTUM];
+        size_t copied = 0;
+        /* Coalesce short reads: fairness counts bytes, not queue fragments. */
+        for (q_chunk_t *c = s->to_edge.head; copied < n; c = c->next) {
+            size_t part = c->len - c->off;
+            if (part > n - copied) part = n - copied;
+            memcpy(data + copied, c->data + c->off, part);
+            copied += part;
         }
-        if (!s->edge_data_inflight && !s->to_edge.head && s->edge_eof_pending && !s->eof_sent) {
-            if (submit_data_owned(ctx, s->id, NULL, 0, 1, s) != 0) {
-                fprintf(stderr, "dropping EOF for closed stream %d\n", s->id);
-                s->edge_eof_pending = 0;
-                continue;
-            }
+        if (submit_data_owned(ctx, s->id, data, n, 0, s) != 0) return -1;
+        for (size_t left = n; left;) {
+            size_t part = s->to_edge.head->len - s->to_edge.head->off;
+            if (part > left) part = left;
+            queue_consume_head(&s->to_edge, part);
+            left -= part;
+        }
+        ctx->send_cursor = s->id;
+        submitted += n;
+        if (send_pending(ctx) != 0) return -1;
+        publish_fair_work(ctx, FAIR_SEND);
+    }
+    /* Empty END_STREAM does not consume flow-control credit. */
+    for (stream_t *s = ctx->streams; s; s = s->next) {
+        if (!s->reset_pending && !s->edge_data_inflight && !s->to_edge.head &&
+            s->edge_eof_pending && !s->eof_sent) {
+            if (submit_data_owned(ctx, s->id, NULL, 0, 1, s) != 0) return -1;
             s->eof_sent = 1;
             s->edge_eof_pending = 0;
         }
     }
+    publish_fair_work(ctx, FAIR_SEND);
     return 0;
 }
 
@@ -1024,7 +1405,7 @@ static void recv_edge_once(h2_ctx_t *ctx, SSL *ssl) {
     if (n > 0) {
         ssize_t rv = nghttp2_session_mem_recv(ctx->session, buf, (size_t)n);
         if (rv < 0) {
-            fprintf(stderr, "nghttp2 recv error during shutdown: %s\n", nghttp2_strerror((int)rv));
+            LOG_ERROR("nghttp2 recv error during shutdown: %s\n", nghttp2_strerror((int)rv));
             ctx->stopping = 1;
         }
     }
@@ -1036,13 +1417,13 @@ static void graceful_shutdown_control(h2_ctx_t *ctx, int edge_fd) {
     uint8_t msg[512];
     size_t msg_len = 0;
     if (control_stream_encode_unregister(msg, sizeof(msg), &msg_len) != 0) {
-        fprintf(stderr, "failed to encode unregister RPC\n");
+        LOG_ERROR("failed to encode unregister RPC\n");
         return;
     }
 
-    fprintf(stderr, "control stream: sending unregister (%zu bytes)\n", msg_len);
+    LOG_INFO("control stream: sending unregister (%zu bytes)\n", msg_len);
     if (submit_data(ctx, ctx->control_stream_id, msg, msg_len, 0) != 0 || send_pending(ctx) != 0) {
-        fprintf(stderr, "failed to send unregister RPC\n");
+        LOG_ERROR("failed to send unregister RPC\n");
         return;
     }
 
@@ -1060,53 +1441,86 @@ static void graceful_shutdown_control(h2_ctx_t *ctx, int edge_fd) {
         if (send_pending(ctx) != 0) break;
     }
 
-    if (!ctx->unregister_acked) fprintf(stderr, "unregister sent; closing edge connection\n");
+    if (!ctx->unregister_acked) LOG_INFO("unregister sent; closing edge connection\n");
 
     submit_data(ctx, ctx->control_stream_id, NULL, 0, 1);
     nghttp2_submit_goaway(ctx->session, NGHTTP2_FLAG_NONE, 0, NGHTTP2_NO_ERROR, NULL, 0);
     send_pending(ctx);
 }
 
-static int tls_connect_edge(SSL_CTX **out_ctx, SSL **out_ssl) {
-    int fd = tcp_connect_host(EDGE_HOST, EDGE_PORT);
+static int edge_wait(tunnel_runtime_t *runtime, int fd, short events, int64_t deadline,
+                     unsigned generation) {
+    while (!g_shutdown_requested && !atomic_load(&runtime->fatal_error)) {
+        if (atomic_load(&runtime->network_generation) != generation) { errno = ENETRESET; return -1; }
+        int64_t remaining = deadline - monotonic_ms();
+        if (remaining <= 0) { errno = ETIMEDOUT; return -1; }
+        struct pollfd pfd = {.fd = fd, .events = events};
+        int n = poll(&pfd, 1, remaining < 100 ? (int)remaining : 100);
+        if (n > 0) return 0;
+        if (n < 0 && errno != EINTR) return -1;
+    }
+    errno = EINTR;
+    return -1;
+}
+
+static int tls_connect_edge(tunnel_runtime_t *runtime, const edge_addr_t *addr,
+                            unsigned index, SSL **out_ssl) {
+    unsigned generation = atomic_load(&runtime->network_generation);
+    int fd = net_connect_addr(addr);
     if (fd < 0) return -1;
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) return -1;
-    SSL_CTX_set_default_verify_paths(ctx);
-    SSL_CTX_load_verify_locations(ctx, "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs");
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    SSL *ssl = SSL_new(ctx);
-    SSL_set_fd(ssl, fd);
-    SSL_set_tlsext_host_name(ssl, EDGE_SNI);
+    /* TCP dialing and TLS handshake each get their own 15-second deadline. */
+    if (edge_wait(runtime, fd, POLLOUT, monotonic_ms() + 15000, generation) != 0 ||
+        net_connect_ready(fd) != 0) {
+        LOG_ERROR("conn=%u TCP dial failed: %s", index, strerror(errno));
+        close(fd); return -1;
+    }
+    net_edge_send_buffer(fd);
+    SSL *ssl = SSL_new(runtime->tls_context);
+    if (!ssl) { close(fd); return -1; }
     const unsigned char alpn[] = {2, 'h', '2'};
-    SSL_set_alpn_protos(ssl, alpn, sizeof(alpn));
-    if (SSL_connect(ssl) != 1) {
-        ERR_print_errors_fp(stderr);
-        close(fd);
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-        return -1;
+    if (SSL_set_fd(ssl, fd) != 1 || SSL_set_tlsext_host_name(ssl, EDGE_SNI) != 1 ||
+        SSL_set_alpn_protos(ssl, alpn, sizeof(alpn)) != 0) goto fail;
+    SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
+    int64_t deadline = monotonic_ms() + 15000;
+    for (;;) {
+        int n = SSL_connect(ssl);
+        if (n == 1) break;
+        int error = SSL_get_error(ssl, n);
+        if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
+            LOG_ERROR("conn=%u TLS handshake failed ssl_error=%d", index, error);
+            goto fail;
+        }
+        if (edge_wait(runtime, fd, error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
+                      deadline, generation) != 0) {
+            LOG_ERROR("conn=%u TLS handshake deadline/interruption: %s", index, strerror(errno));
+            goto fail;
+        }
     }
     const unsigned char *proto = NULL;
     unsigned int proto_len = 0;
     SSL_get0_alpn_selected(ssl, &proto, &proto_len);
-    if (proto_len == 2 && memcmp(proto, "h2", 2) == 0) {
-        fprintf(stderr, "edge negotiated ALPN h2\n");
-    } else {
-        fprintf(stderr, "edge did not negotiate ALPN h2; continuing with HTTP/2 framing\n");
+    if (proto_len && (proto_len != 2 || memcmp(proto, "h2", 2))) {
+        LOG_ERROR("conn=%u edge did not negotiate ALPN h2", index);
+        goto fail;
     }
-    set_nonblock(fd, true);
-    *out_ctx = ctx;
+    /* Some tunnel edge listeners omit ALPN. They still speak the reverse
+     * HTTP/2 protocol, validated by nghttp2's client preface/settings parser. */
+    if (!proto_len) LOG_DEBUG("conn=%u edge omitted ALPN; using tunnel HTTP/2 framing", index);
     *out_ssl = ssl;
     return fd;
+fail:
+    SSL_free(ssl);
+    close(fd);
+    return -1;
 }
 
 static int init_h2(h2_ctx_t *ctx) {
     nghttp2_session_callbacks *cb;
-    nghttp2_session_callbacks_new(&cb);
+    if (nghttp2_session_callbacks_new(&cb) != 0) return -1;
     nghttp2_session_callbacks_set_on_begin_headers_callback(cb, on_begin_headers_cb);
     nghttp2_session_callbacks_set_on_header_callback(cb, on_header_cb);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cb, on_frame_recv_cb);
+    nghttp2_session_callbacks_set_on_frame_send_callback(cb, on_frame_send_cb);
     nghttp2_session_callbacks_set_on_stream_close_callback(cb, on_stream_close_cb);
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, on_data_chunk_recv_cb);
     nghttp2_option *option = NULL;
@@ -1120,20 +1534,21 @@ static int init_h2(h2_ctx_t *ctx) {
     nghttp2_session_callbacks_del(cb);
     if (rv != 0) return -1;
     nghttp2_settings_entry iv[] = {{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1024},
-                                   {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 256 * 1024}};
+                                   {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 32 * 1024}};
     return nghttp2_submit_settings(ctx->session, NGHTTP2_FLAG_NONE, iv, 2);
 }
 
 static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_streams, int base,
                          int nfds) {
+    size_t queued = total_edge_queue_bytes(ctx);
+    size_t global_room = queued < STREAM_QUEUE_GLOBAL_HIGH ? STREAM_QUEUE_GLOBAL_HIGH - queued : 0;
     for (int idx = base; idx < nfds; idx++) {
         stream_t *s = poll_streams[idx];
         if (!s || s->origin_fd < 0 || s->origin_fd != pfds[idx].fd) continue;
 
         if ((pfds[idx].revents & POLLOUT) && s->to_origin.head) {
             if (queue_flush_fd(&s->to_origin, s->origin_fd) != 0) {
-                close(s->origin_fd);
-                s->origin_fd = -1;
+                fail_stream(ctx, s);
                 continue;
             }
             maybe_consume_stream(ctx, s, 0);
@@ -1141,24 +1556,33 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
 
         if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
             uint8_t buf[BUF_SIZE];
-            ssize_t n = recv(s->origin_fd, buf, sizeof(buf), 0);
+            size_t capacity = origin_read_capacity(ctx, s, global_room);
+            if (!capacity) continue;
+            size_t before = s->to_edge.bytes;
+            ssize_t n = recv(s->origin_fd, buf, capacity, 0);
             if (n > 0) {
                 if (s->kind == STREAM_WS) {
-                    send_ws_binary_h2(ctx, s, buf, (size_t)n);
+                    if (send_ws_binary_h2(ctx, s, buf, (size_t)n) != 0) {
+                        LOG_DEBUG("stream %d websocket edge queue full: incoming=%zd\n",
+                                s->id, n);
+                        fail_stream(ctx, s);
+                    }
                 } else if (s->kind == STREAM_VLESS) {
                     ws_send_ctx_t ws_ctx = {.ctx = ctx, .stream = s};
-                    vless_send_origin_data(&s->vless, buf, (size_t)n, send_ws_binary_adapter,
-                                           &ws_ctx);
+                    if (vless_send_origin_data(&s->vless, buf, (size_t)n, send_ws_binary_adapter,
+                                               &ws_ctx) != 0) {
+                        LOG_DEBUG("stream %d vless edge queue full: incoming=%zd\n",
+                                s->id, n);
+                        fail_stream(ctx, s);
+                    }
                 } else if (s->kind == STREAM_HTTP && !s->origin_headers_done) {
-                    if (s->origin_in_len + (size_t)n > sizeof(s->origin_in)) {
+                    if (buffer_append(&s->origin_in, &s->origin_in_len, &s->origin_in_capacity, ORIGIN_BUFFER_LIMIT, buf, (size_t)n) != 0) {
                         send_response(ctx, s, 502, NULL, 0, 1);
                         s->eof_sent = 1;
                         close(s->origin_fd);
                         s->origin_fd = -1;
                         continue;
                     }
-                    memcpy(s->origin_in + s->origin_in_len, buf, (size_t)n);
-                    s->origin_in_len += (size_t)n;
                     uint8_t *end = NULL;
                     for (size_t j = 3; j < s->origin_in_len; j++) {
                         if (s->origin_in[j - 3] == '\r' && s->origin_in[j - 2] == '\n' &&
@@ -1169,7 +1593,7 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
                     }
                     if (end) {
                         size_t header_len = (size_t)(end - s->origin_in);
-                        char hdrbuf[BUF_SIZE * 4];
+                        char hdrbuf[ORIGIN_BUFFER_LIMIT + 1];
                         memcpy(hdrbuf, s->origin_in, header_len);
                         hdrbuf[header_len] = 0;
                         scan_http_content_length(s, hdrbuf);
@@ -1179,22 +1603,33 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
                             body_len = s->http_content_length;
                         }
                         if (s->http_is_ws) {
-                            submit_h2_headers_from_http(ctx, s, hdrbuf, 1);
+                            if (submit_h2_headers_from_http(ctx, s, hdrbuf, 1) != 0 ||
+                                (body_len && queue_append(&s->to_edge, s->origin_in + header_len, body_len, 0) != 0)) {
+                                fail_stream(ctx, s); continue;
+                            }
                         } else {
                             parse_http_status(s, hdrbuf);
                             int done =
                                 s->http_has_content_length && body_len >= s->http_content_length;
                             if (body_len) {
-                                submit_status_response_data(ctx, s, s->http_status,
-                                                            s->origin_in + header_len, body_len,
-                                                            done);
+                                if (submit_status_response_data(ctx, s, s->http_status,
+                                                                s->origin_in + header_len, body_len,
+                                                                done) != 0) {
+                                    LOG_DEBUG("stream %d http edge queue full\n", s->id);
+                                    fail_stream(ctx, s);
+                                    continue;
+                                }
                                 s->http_body_sent += body_len;
                             } else if (s->http_has_content_length && s->http_content_length == 0) {
-                                submit_status_response_data(ctx, s, s->http_status, NULL, 0, 1);
+                                if (submit_status_response_data(ctx, s, s->http_status, NULL, 0, 1) != 0) {
+                                    fail_stream(ctx, s);
+                                    continue;
+                                }
                                 done = 1;
+                            } else if (submit_status_response_data(ctx, s, s->http_status, NULL, 0, 0) != 0) {
+                                fail_stream(ctx, s); continue;
                             }
                             if (done) {
-                                s->eof_sent = 1;
                                 close(s->origin_fd);
                                 s->origin_fd = -1;
                             }
@@ -1208,26 +1643,34 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
                     size_t send_len = (size_t)n < remaining ? (size_t)n : remaining;
                     s->http_body_sent += send_len;
                     int done = s->http_body_sent >= s->http_content_length;
-                    submit_status_response_data(ctx, s, s->http_status ? s->http_status : 200, buf,
-                                                send_len, done);
+                    if (submit_status_response_data(ctx, s, s->http_status ? s->http_status : 200, buf,
+                                                    send_len, done) != 0) {
+                        LOG_DEBUG("stream %d http edge queue full\n", s->id);
+                        fail_stream(ctx, s);
+                        continue;
+                    }
                     if (done) {
-                        s->eof_sent = 1;
                         close(s->origin_fd);
                         s->origin_fd = -1;
                     }
                 } else if (queue_append(&s->to_edge, buf, (size_t)n, 0) != 0) {
-                    fprintf(stderr, "stream %d edge queue append failed: incoming=%zd\n", s->id, n);
-                    close(s->origin_fd);
-                    s->origin_fd = -1;
+                    LOG_DEBUG("stream %d edge queue append failed: incoming=%zd\n", s->id, n);
+                    fail_stream(ctx, s);
                 }
-            } else if (!s->eof_sent) {
+                if (s->to_edge.bytes > before) {
+                    size_t added = s->to_edge.bytes - before;
+                    global_room = added < global_room ? global_room - added : 0;
+                }
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            } else {
                 if (n < 0) {
-                    fprintf(stderr, "stream %d origin recv failed: errno=%d %s\n", s->id, errno,
+                    LOG_DEBUG("stream %d origin recv failed: errno=%d %s\n", s->id, errno,
                             strerror(errno));
                 } else {
-                    fprintf(stderr, "stream %d origin EOF\n", s->id);
+                    LOG_DEBUG("stream %d origin EOF\n", s->id);
                 }
-                s->edge_eof_pending = 1;
+                if (!s->eof_sent) s->edge_eof_pending = 1;
                 close(s->origin_fd);
                 s->origin_fd = -1;
             }
@@ -1235,136 +1678,317 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
     }
 }
 
-static int run_edge_h2_once(const tunnel_token_t *token, route_t *routes, size_t *route_count,
-                            const char *websockify_path, const char *vless_path) {
-    SSL_CTX *ssl_ctx = NULL;
-    SSL *ssl = NULL;
-    int edge_fd = tls_connect_edge(&ssl_ctx, &ssl);
-    if (edge_fd < 0) {
-        fprintf(stderr, "failed to connect edge %s:%s\n", EDGE_HOST, EDGE_PORT);
-        return 1;
+static int pump_dials(h2_ctx_t *ctx) {
+    for (stream_t *s = ctx->streams; s; s = s->next) {
+        if (s->dial) {
+            int n = net_dial_step(s->dial, &s->origin_fd);
+            if (n == 0) continue;
+            net_dial_destroy(s->dial); s->dial = NULL;
+            if (n < 0) {
+                LOG_DEBUG("conn=%u stream=%d origin dial failed", ctx->conn_index, s->id);
+                if (s->kind == STREAM_HTTP && !s->response_started) {
+                    queue_clear(&s->to_origin);
+                    maybe_consume_stream(ctx, s, 1);
+                    send_response(ctx, s, 502, NULL, 0, 1);
+                } else fail_stream(ctx, s);
+            }
+        }
+        if (s->client_eof && !s->origin_write_closed && s->origin_fd >= 0 && !s->to_origin.head &&
+            !(s->kind == STREAM_VLESS && vless_is_udp(&s->vless))) {
+            shutdown(s->origin_fd, SHUT_WR);
+            s->origin_write_closed = 1;
+        }
     }
-    fprintf(stderr, "connected to edge %s:%s using h2\n", EDGE_HOST, EDGE_PORT);
+    return 0;
+}
+
+static int tick_health(h2_ctx_t *ctx) {
+    int64_t now = monotonic_ms();
+    if (!ctx->registered && now >= ctx->register_deadline) {
+        LOG_ERROR("conn=%u tunnel registration deadline exceeded", ctx->conn_index);
+        return -1;
+    }
+    if (ctx->ping_pending && now >= ctx->ping_deadline) {
+        LOG_ERROR("conn=%u HTTP/2 PING timeout after %d ms tls_queued=%zu", ctx->conn_index,
+                  PING_TIMEOUT_MS, ctx->tls_out.bytes);
+        return -1;
+    }
+    if (!ctx->ping_pending && now >= ctx->next_ping) {
+        uint64_t nonce = (uint64_t)now;
+        for (unsigned i = 0; i < 8; i++) ctx->ping_data[i] = (uint8_t)(nonce >> (8 * i));
+        if (nghttp2_submit_ping(ctx->session, NGHTTP2_FLAG_NONE, ctx->ping_data) != 0) return -1;
+        ctx->ping_pending = 1;
+        /* Includes time in the bounded TLS output queue: a locally stuck write
+         * must not leave a PING without a deadline either. */
+        ctx->ping_deadline = now + PING_TIMEOUT_MS;
+    }
+    if (now - ctx->last_stats >= 10000) {
+        size_t origins = 0, dials = 0, providers = 0, origin_queued = 0;
+        for (stream_t *s = ctx->streams; s; s = s->next) {
+            origins += s->origin_fd >= 0;
+            dials += s->dial != NULL;
+            origin_queued += s->to_origin.bytes;
+        }
+        for (out_chunk_t *c = ctx->pending_data; c; c = c->next) providers++;
+        LOG_DEBUG("conn=%u resources streams=%zu origins=%zu dials=%zu providers=%zu edge_queued=%zu origin_queued=%zu",
+                  ctx->conn_index, ctx->stream_count, origins, dials, providers,
+                  total_edge_queue_bytes(ctx), origin_queued);
+        struct tcp_info info = {0};
+        socklen_t info_len = sizeof(info);
+        if (getsockopt(SSL_get_fd(ctx->ssl), IPPROTO_TCP, TCP_INFO, &info, &info_len) == 0)
+            LOG_DEBUG("conn=%u transport remote_window=%d rtt_us=%u unacked=%u lost=%u retransmits=%u cwnd=%u",
+                      ctx->conn_index, nghttp2_session_get_remote_window_size(ctx->session),
+                      info.tcpi_rtt, info.tcpi_unacked, info.tcpi_lost, info.tcpi_total_retrans, info.tcpi_snd_cwnd);
+        for (stream_t *s = ctx->streams; s; s = s->next)
+            if (s->to_edge.bytes >= 32 * 1024)
+                LOG_DEBUG("conn=%u stream=%d queued=%zu remote_window=%d", ctx->conn_index,
+                          s->id, s->to_edge.bytes, nghttp2_session_get_stream_remote_window_size(ctx->session, s->id));
+        ctx->last_stats = now;
+    }
+    return 0;
+}
+
+static int run_edge_h2_once(tunnel_runtime_t *runtime, unsigned index, unsigned attempt,
+                            size_t address_index) {
+    SSL *ssl = NULL;
+    const edge_addr_t *addr = &runtime->edges[address_index];
+    char address[INET6_ADDRSTRLEN] = "?";
+    if (addr->addr.ss_family == AF_INET)
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)&addr->addr)->sin_addr, address, sizeof(address));
+    else inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&addr->addr)->sin6_addr, address, sizeof(address));
+    LOG_INFO("conn=%u dialing edge=%s attempt=%u", index, address, attempt);
+    int edge_fd = tls_connect_edge(runtime, addr, index, &ssl);
+    if (edge_fd < 0) return 0;
+    LOG_INFO("conn=%u connected edge=%s using h2", index, address);
 
     h2_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
+    route_t routes[MAX_ROUTES];
     ctx.ssl = ssl;
+    ctx.runtime = runtime;
+    ctx.conn_index = index;
+    ctx.attempt = attempt;
     ctx.routes = routes;
-    ctx.route_count = route_count ? *route_count : 0;
     ctx.route_capacity = MAX_ROUTES;
-    ctx.token = *token;
-    ctx.websockify_path = websockify_path;
-    ctx.vless_path = vless_path;
+    ctx.token = runtime->token;
+    memcpy(ctx.client_id, runtime->client_id, 16);
+    ctx.websockify_path = runtime->options.websockify_path;
+    ctx.vless_path = runtime->options.vless_path;
     ctx.control_stream_id = -1;
-    uuid_v4(ctx.client_id);
-    if (init_h2(&ctx) != 0) {
-        fprintf(stderr, "failed to initialize h2 session\n");
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        SSL_CTX_free(ssl_ctx);
-        return 1;
-    }
-    if (send_pending(&ctx) != 0) {
-        fprintf(stderr, "failed to send initial h2 settings\n");
-        ctx.stopping = 1;
-    }
+    ctx.register_deadline = monotonic_ms() + REGISTER_TIMEOUT_MS;
+    ctx.next_ping = monotonic_ms() + PING_INTERVAL_MS;
+    ctx.last_stats = monotonic_ms();
+    ctx.ssl_read_want = POLLIN;
+    if (resolver_init(&ctx.resolver) != 0 || init_h2(&ctx) != 0) goto cleanup;
+    if (send_pending(&ctx) != 0) goto cleanup;
 
-    while (!ctx.stopping) {
-        if (g_shutdown_requested) {
-            ctx.stopping = 1;
-            break;
+    unsigned generation = atomic_load(&runtime->network_generation);
+    while (!ctx.stopping && !g_shutdown_requested && !atomic_load(&runtime->fatal_error)) {
+        unsigned next_generation = atomic_load(&runtime->network_generation);
+        if (generation != next_generation) {
+            generation = next_generation;
+            if (!ctx.ping_pending) ctx.next_ping = monotonic_ms();
+            ares_reinit(ctx.resolver.channel);
         }
-        int count = 1;
-        for (stream_t *s = ctx.streams; s && count < 256; s = s->next)
-            if (s->origin_fd >= 0) count++;
-        struct pollfd pfds[256];
-        stream_t *poll_streams[256];
+        if (tick_health(&ctx) != 0) break;
+        enforce_edge_budget(&ctx);
+        pump_dials(&ctx);
+        struct pollfd pfds[MAX_POLL_FDS + MAX_DNS_FDS + 1];
+        stream_t *poll_streams[MAX_POLL_FDS + MAX_DNS_FDS + 1];
         memset(poll_streams, 0, sizeof(poll_streams));
-        pfds[0].fd = edge_fd;
-        pfds[0].events = POLLIN | (ctx.tls_out.head ? POLLOUT : 0);
-        poll_streams[0] = NULL;
+        pfds[0] = (struct pollfd){.fd = edge_fd, .events = POLLIN | ctx.ssl_read_want |
+            (ctx.tls_out.head && ctx.ssl_write_want != POLLIN ? POLLOUT : 0)};
         int i = 1;
-        for (stream_t *s = ctx.streams; s && i < 256; s = s->next) {
-            if (s->origin_fd >= 0) {
-                pfds[i].fd = s->origin_fd;
-                pfds[i].events = (s->to_edge.bytes < STREAM_QUEUE_HIGH ? POLLIN : 0) |
-                                 (s->to_origin.head ? POLLOUT : 0);
-                poll_streams[i] = s;
-                i++;
-            }
+        size_t queued = total_edge_queue_bytes(&ctx);
+        size_t global_room = queued < STREAM_QUEUE_GLOBAL_HIGH ? STREAM_QUEUE_GLOBAL_HIGH - queued : 0;
+        for (stream_t *s = ctx.streams; s && i < MAX_POLL_FDS; s = s->next) {
+            int fd = s->origin_fd >= 0 ? s->origin_fd : net_dial_fd(s->dial);
+            if (fd < 0) continue;
+            pfds[i] = (struct pollfd){.fd = fd,
+                .events = s->dial ? POLLOUT :
+                    ((origin_read_capacity(&ctx, s, global_room) ? POLLIN : 0) |
+                     (s->to_origin.head ? POLLOUT : 0))};
+            /* poll reports HUP even with events=0. Suppress these descriptors
+             * until there is room to drain their final bytes. */
+            if (!pfds[i].events) pfds[i].fd = -1;
+            poll_streams[i++] = s;
         }
-        int pr = poll(pfds, i, 1000);
+        int origin_end = i;
+        int wake_index = i++;
+        pfds[wake_index] = (struct pollfd){.fd = runtime->fair.wake_fd[index], .events = POLLIN};
+        int dns_start = i;
+        int dns_count = resolver_pollfds(&ctx.resolver, pfds + i);
+        i += dns_count;
+        int timeout = has_stream_edge_work(&ctx) || SSL_pending(ssl) || ctx.ssl_read_pending ? 0 : 100;
+        int pr = poll(pfds, (nfds_t)i, timeout);
         if (pr < 0) {
             if (errno == EINTR) continue;
-            fprintf(stderr, "poll failed: %s\n", strerror(errno));
+            LOG_ERROR("conn=%u poll failed: %s", index, strerror(errno));
             break;
         }
-        if ((pfds[0].revents & POLLOUT) && flush_tls_out(&ctx) != 0) {
-            fprintf(stderr, "failed to flush TLS output\n");
-            break;
+        resolver_process(&ctx.resolver, pfds + dns_start, dns_count);
+        if (pfds[wake_index].revents & POLLIN) {
+            fair_group_drain_wake(&runtime->fair, index);
+            ctx.fair_wait[0] = ctx.fair_wait[1] = 0;
         }
-        pump_origins(&ctx, pfds, poll_streams, 1, i);
-        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            uint8_t buf[BUF_SIZE];
-            int n = SSL_read(ssl, buf, sizeof(buf));
-            if (n > 0) {
-                ssize_t rv = nghttp2_session_mem_recv(ctx.session, buf, (size_t)n);
-                if (rv < 0) {
-                    fprintf(stderr, "nghttp2 recv error: %s\n", nghttp2_strerror((int)rv));
-                    break;
-                }
-            } else {
-                int e = SSL_get_error(ssl, n);
-                if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
-                    fprintf(stderr, "edge SSL_read failed: ssl_error=%d n=%d errno=%d\n", e, n,
-                            errno);
+        if (ctx.resolver.failed) { LOG_ERROR("DNS socket limit exceeded"); break; }
+        if (ctx.tls_out.head && (pfds[0].revents & (POLLIN | POLLOUT)) && flush_tls_out(&ctx) != 0) break;
+        pump_origins(&ctx, pfds, poll_streams, 1, origin_end);
+        if (ctx.ssl_read_pending || SSL_pending(ssl) || (pfds[0].revents & (POLLIN | POLLOUT | POLLHUP | POLLERR | POLLNVAL))) {
+            ctx.ssl_read_pending = 0;
+            for (unsigned reads = 0; reads < 64; reads++) {
+                uint8_t buf[BUF_SIZE];
+                int n = SSL_read(ssl, buf, sizeof(buf));
+                if (n > 0) {
+                    ctx.ssl_read_want = POLLIN;
+                    ssize_t rv = nghttp2_session_mem_recv(ctx.session, buf, (size_t)n);
+                    if (rv < 0) {
+                        LOG_ERROR("conn=%u nghttp2 recv error: %s", index, nghttp2_strerror((int)rv));
+                        ctx.stopping = 1;
+                        break;
+                    }
+                    /* Drain until WANT_READ, including additional TLS records
+                     * already buffered below SSL_pending(). A fixed budget
+                     * keeps origins and control timers responsive. */
+                    if (reads == 63) ctx.ssl_read_pending = 1;
+                } else {
+                    int error = SSL_get_error(ssl, n);
+                    if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)
+                        ctx.ssl_read_want = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+                    else {
+                        LOG_INFO("conn=%u edge closed ssl_error=%d errno=%d", index, error, errno);
+                        ctx.stopping = 1;
+                    }
                     break;
                 }
             }
         }
-        if (drain_edge_queues(&ctx) != 0) {
-            fprintf(stderr, "failed to drain stream edge queues\n");
-            break;
-        }
-        if (send_pending(&ctx) != 0) {
-            fprintf(stderr, "failed to send pending h2/TLS data\n");
-            break;
-        }
+        if (drain_receive_credit(&ctx) != 0 || drain_edge_queues(&ctx) != 0 || send_pending(&ctx) != 0) break;
     }
-
     if (g_shutdown_requested) graceful_shutdown_control(&ctx, edge_fd);
-    SSL_shutdown(ssl);
-    nghttp2_session_del(ctx.session);
-    SSL_free(ssl);
-    SSL_CTX_free(ssl_ctx);
+cleanup:
+    fair_group_update(&runtime->fair, FAIR_SEND, index, 0);
+    fair_group_update(&runtime->fair, FAIR_RECEIVE, index, 0);
+    /* Destroy nghttp2 before releasing providers; it retains their source.ptr.
+     * Streams cancel their pending dial references before resolver destruction,
+     * which completes any abandoned DNS callbacks. */
+    if (ctx.session) nghttp2_session_del(ctx.session);
+    free_pending_data(&ctx, 0);
     queue_clear(&ctx.tls_out);
     clear_streams(&ctx);
-    if (route_count) *route_count = ctx.route_count;
-    return g_shutdown_requested ? 0 : 1;
+    resolver_destroy(&ctx.resolver);
+    SSL_shutdown(ssl); /* Nonblocking, best effort; never wait on a broken edge. */
+    SSL_free(ssl);
+    close(edge_fd); /* SSL_set_fd uses BIO_NOCLOSE. */
+    return ctx.registered;
 }
 
-int run_edge_h2(const tunnel_token_t *token, const char *websockify_path, const char *vless_path) {
-    SSL_library_init();
-    SSL_load_error_strings();
-    signal(SIGPIPE, SIG_IGN);
-    signal(SIGINT, handle_shutdown_signal);
-    signal(SIGTERM, handle_shutdown_signal);
-
-    route_t routes[MAX_ROUTES];
-    size_t route_count = 0;
-    memset(routes, 0, sizeof(routes));
-
-    int backoff = 1;
-    while (!g_shutdown_requested) {
-        int rc = run_edge_h2_once(token, routes, &route_count, websockify_path, vless_path);
-        if (g_shutdown_requested || rc == 0) break;
-
-        fprintf(stderr, "edge connection ended; reconnecting in %d seconds\n", backoff);
-        for (int waited = 0; waited < backoff && !g_shutdown_requested; waited++) sleep(1);
+static void *connection_worker(void *arg) {
+    worker_arg_t *worker = arg;
+    tunnel_runtime_t *runtime = worker->runtime;
+    unsigned attempt = 0, backoff = 1;
+    unsigned generation = atomic_load(&runtime->network_generation);
+    size_t address_index = worker->index % runtime->edge_count;
+    while (!g_shutdown_requested && !atomic_load(&runtime->fatal_error)) {
+        /* An IPv6 failure must not rotate onto an address already occupied by
+         * another HA connection. The edge rejects those with EDUPCONN. */
+        pthread_mutex_lock(&runtime->routes_lock);
+        if (!runtime->options.edge && runtime->edge_count >= runtime->options.ha_connections) {
+            for (size_t n = 0; n < runtime->edge_count; n++) {
+                size_t candidate = (address_index + n) % runtime->edge_count;
+                if (!runtime->edge_in_use[candidate]) { address_index = candidate; break; }
+            }
+        }
+        runtime->edge_in_use[address_index]++;
+        pthread_mutex_unlock(&runtime->routes_lock);
+        int registered = run_edge_h2_once(runtime, worker->index, attempt, address_index);
+        pthread_mutex_lock(&runtime->routes_lock);
+        runtime->edge_in_use[address_index]--;
+        pthread_mutex_unlock(&runtime->routes_lock);
+        if (g_shutdown_requested || atomic_load(&runtime->fatal_error)) break;
+        if (registered) { backoff = 1; attempt = 0; }
+        else attempt++;
+        /* Positive jitter keeps a hard upper bound while avoiding retry bursts. */
+        uint8_t random[16]; uuid_v4(random);
+        int delay = (int)backoff * 800 + random[0] * (int)backoff * 200 / 255;
+        LOG_INFO("conn=%u reconnecting in %d ms", worker->index, delay);
+        int64_t deadline = monotonic_ms() + delay;
+        while (!g_shutdown_requested && !atomic_load(&runtime->fatal_error) && monotonic_ms() < deadline) {
+            unsigned current = atomic_load(&runtime->network_generation);
+            if (current != generation) { generation = current; break; }
+            poll(NULL, 0, 100);
+        }
+        address_index = (address_index + 1) % runtime->edge_count;
         if (backoff < RECONNECT_BACKOFF_MAX) {
             backoff *= 2;
             if (backoff > RECONNECT_BACKOFF_MAX) backoff = RECONNECT_BACKOFF_MAX;
         }
     }
-    return 0;
+    return NULL;
+}
+
+int run_edge_h2(const tunnel_token_t *token, const tunnel_options_t *options) {
+    g_shutdown_requested = 0;
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = handle_shutdown_signal;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    if (ares_library_init(ARES_LIB_INIT_ALL) != ARES_SUCCESS) return 1;
+    SSL_library_init();
+    SSL_load_error_strings();
+    tunnel_runtime_t runtime;
+    memset(&runtime, 0, sizeof(runtime));
+    runtime.token = *token;
+    runtime.options = *options;
+    atomic_init(&runtime.network_generation, 0);
+    atomic_init(&runtime.fatal_error, 0);
+    pthread_mutex_init(&runtime.routes_lock, NULL);
+    uuid_v4(runtime.client_id);
+    int result = 1;
+    int fair_ready = fair_group_init(&runtime.fair, options->ha_connections) == 0;
+    if (!fair_ready) { LOG_ERROR("fair scheduler initialization failed"); goto done; }
+    if (discover_edges(options->edge, runtime.edges, &runtime.edge_count) != 0) {
+        LOG_ERROR("initial edge DNS discovery failed; exiting for the service manager to retry");
+        goto done;
+    }
+    runtime.tls_context = SSL_CTX_new(TLS_client_method());
+    if (!runtime.tls_context) goto done;
+    /* Retain the existing mini-client certificate policy. */
+    SSL_CTX_set_verify(runtime.tls_context, SSL_VERIFY_NONE, NULL);
+    int watch = network_watch_open();
+    if (watch < 0) LOG_INFO("network notifications unavailable; using timed reconnects");
+    pthread_t threads[16];
+    worker_arg_t workers[16];
+    unsigned started = 0;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    for (; started < options->ha_connections; started++) {
+        workers[started] = (worker_arg_t){.runtime = &runtime, .index = started};
+        if (pthread_create(&threads[started], &attr, connection_worker, &workers[started]) != 0) {
+            atomic_store(&runtime.fatal_error, 1);
+            break;
+        }
+    }
+    pthread_attr_destroy(&attr);
+    while (!g_shutdown_requested && !atomic_load(&runtime.fatal_error)) {
+        struct pollfd pfd = {.fd = watch, .events = POLLIN};
+        int n = poll(&pfd, 1, 100);
+        if (n > 0 && network_watch_changed(watch)) {
+            LOG_INFO("network address/link/route changed; waking connection retries");
+            atomic_fetch_add(&runtime.network_generation, 1);
+        }
+    }
+    for (unsigned i = 0; i < started; i++) pthread_join(threads[i], NULL);
+    if (watch >= 0) close(watch);
+    result = atomic_load(&runtime.fatal_error) ? 1 : 0;
+done:
+    if (fair_ready) fair_group_destroy(&runtime.fair);
+    if (runtime.tls_context) SSL_CTX_free(runtime.tls_context);
+    pthread_mutex_destroy(&runtime.routes_lock);
+    ares_library_cleanup();
+    return result;
 }

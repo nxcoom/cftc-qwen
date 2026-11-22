@@ -26,8 +26,8 @@ void capnp_builder_init(capnp_builder_t *b, uint8_t *buf, size_t cap) {
 
 int capnp_alloc(capnp_builder_t *b, size_t words) {
     size_t aligned = align8(b->pos);
+    if (aligned > b->cap || words > (b->cap - aligned) / 8) return -1;
     size_t need = aligned + words * 8;
-    if (need > b->cap) return -1;
     if (aligned > b->pos) memset(b->buf + b->pos, 0, aligned - b->pos);
     int ret = (int)aligned;
     b->pos = need;
@@ -36,8 +36,8 @@ int capnp_alloc(capnp_builder_t *b, size_t words) {
 
 void capnp_write_struct_ptr(uint8_t *buf, size_t ptr_offset, size_t struct_offset,
                             uint16_t data_words, uint16_t ptr_count) {
-    int32_t off_words = (int32_t)((struct_offset - ptr_offset - 8) / 8);
-    uint32_t lo = ((uint32_t)(off_words << 2)) | 0;
+    int32_t off_words = (int32_t)(((int64_t)struct_offset - (int64_t)ptr_offset - 8) / 8);
+    uint32_t lo = (uint32_t)off_words << 2;
     uint32_t hi = (uint32_t)data_words | ((uint32_t)ptr_count << 16);
     w32(buf + ptr_offset, lo);
     w32(buf + ptr_offset + 4, hi);
@@ -45,8 +45,8 @@ void capnp_write_struct_ptr(uint8_t *buf, size_t ptr_offset, size_t struct_offse
 
 void capnp_write_list_ptr(uint8_t *buf, size_t ptr_offset, size_t list_offset,
                           uint8_t elem_size, uint32_t count) {
-    int32_t off_words = (int32_t)((list_offset - ptr_offset - 8) / 8);
-    uint32_t lo = ((uint32_t)(off_words << 2)) | 1;
+    int32_t off_words = (int32_t)(((int64_t)list_offset - (int64_t)ptr_offset - 8) / 8);
+    uint32_t lo = ((uint32_t)off_words << 2) | 1;
     uint32_t hi = (uint32_t)elem_size | (count << 3);
     w32(buf + ptr_offset, lo);
     w32(buf + ptr_offset + 4, hi);
@@ -111,7 +111,8 @@ int capnp_read_struct_ptr(const capnp_reader_t *r, size_t ptr_offset,
     *data_words = (uint16_t)(hi & 0xffff);
     *ptr_count = (uint16_t)(hi >> 16);
     int64_t off = (int64_t)ptr_offset + 8 + (int64_t)off_words * 8;
-    if (off < 0 || (size_t)off > r->seg_len) return -1;
+    if (off < 0 || (size_t)off > r->seg_len ||
+        (size_t)*data_words + *ptr_count > (r->seg_len - (size_t)off) / 8) return -1;
     *struct_offset = (size_t)off;
     return 0;
 }

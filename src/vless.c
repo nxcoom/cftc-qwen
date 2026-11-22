@@ -1,10 +1,14 @@
 #include "vless.h"
 #include "util.h"
+#include "log.h"
 
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+
+#define VLESS_BUFFER_LIMIT (256 * 1024 + 512)
 
 #define VLESS_CMD_TCP 0x01
 #define VLESS_CMD_UDP 0x02
@@ -79,12 +83,10 @@ static int parse_vless_request(const uint8_t *buf, size_t len, size_t *used, uin
 
 static int handle_udp_payload(vless_stream_t *s, const uint8_t *data, size_t len,
                               vless_send_origin_cb send_origin, void *origin_user_data) {
-    if (s->in_len + len > sizeof(s->in)) {
+    if (buffer_append(&s->in, &s->in_len, &s->in_capacity, VLESS_BUFFER_LIMIT, data, len) != 0) {
         s->in_len = 0;
         return -1;
     }
-    memcpy(s->in + s->in_len, data, len);
-    s->in_len += len;
     while (s->in_len >= 2) {
         size_t pkt_len = ((size_t)s->in[0] << 8) | s->in[1];
         if (s->in_len < pkt_len + 2) break;
@@ -96,13 +98,11 @@ static int handle_udp_payload(vless_stream_t *s, const uint8_t *data, size_t len
 }
 
 int vless_handle_client_data(vless_stream_t *s, int stream_id, const uint8_t *data, size_t len,
-                             int *origin_fd, vless_send_origin_cb send_origin,
+                             vless_connect_cb connect_origin, vless_send_origin_cb send_origin,
                              void *origin_user_data, vless_send_ws_cb send_ws,
                              void *send_user_data) {
     if (!s->header_done) {
-        if (s->in_len + len > sizeof(s->in)) return -1;
-        memcpy(s->in + s->in_len, data, len);
-        s->in_len += len;
+        if (buffer_append(&s->in, &s->in_len, &s->in_capacity, VLESS_BUFFER_LIMIT, data, len) != 0) return -1;
 
         size_t used = 0;
         uint8_t version = 0, cmd = 0;
@@ -112,14 +112,12 @@ int vless_handle_client_data(vless_stream_t *s, int stream_id, const uint8_t *da
         if (ok == 0) return 0;
         if (ok < 0) return -1;
 
-        *origin_fd = cmd == VLESS_CMD_TCP ? tcp_connect_host(host, port)
-                                          : udp_connect_host(host, port);
-        if (*origin_fd < 0) return -1;
-        set_nonblock(*origin_fd, true);
+        if (connect_origin(origin_user_data, host, port,
+                           cmd == VLESS_CMD_TCP ? SOCK_STREAM : SOCK_DGRAM) != 0) return -1;
         s->version = version;
         s->cmd = cmd;
         s->header_done = 1;
-        fprintf(stderr, "vless stream %d: %s -> %s:%s\n", stream_id,
+        LOG_DEBUG("vless stream %d: %s -> %s:%s\n", stream_id,
                 cmd == VLESS_CMD_TCP ? "tcp" : "udp", host, port);
         if (send_vless_response_header(s, send_ws, send_user_data) != 0) return -1;
 

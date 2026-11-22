@@ -4,7 +4,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netdb.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -22,17 +21,40 @@ static int b64_decode(const char *in, uint8_t *out, size_t out_cap, size_t *out_
     if (!tmp) return -1;
     memcpy(tmp, in, len);
     for (size_t i = len; i < padded; i++) tmp[i] = '=';
-    int n = EVP_DecodeBlock(out, (const unsigned char *)tmp, (int)padded);
+    uint8_t *decoded = malloc(padded / 4 * 3 + 1);
+    if (!decoded) { free(tmp); return -1; }
+    int n = EVP_DecodeBlock(decoded, (const unsigned char *)tmp, (int)padded);
     if (n < 0 || (size_t)n > out_cap) {
         free(tmp);
+        free(decoded);
         return -1;
     }
     while (padded && tmp[padded - 1] == '=') {
         n--;
         padded--;
     }
+    if (n < 0) { free(decoded); free(tmp); return -1; }
     *out_len = (size_t)n;
+    memcpy(out, decoded, (size_t)n);
+    free(decoded);
     free(tmp);
+    return 0;
+}
+
+int buffer_append(uint8_t **buffer, size_t *len, size_t *capacity, size_t limit,
+                  const uint8_t *data, size_t count) {
+    if (*len > limit || count > limit - *len) return -1;
+    size_t need = *len + count;
+    if (need > *capacity) {
+        size_t cap = *capacity ? *capacity : 1024;
+        while (cap < need) cap = cap > limit / 2 ? limit : cap * 2;
+        uint8_t *next = realloc(*buffer, cap);
+        if (!next) return -1;
+        *buffer = next;
+        *capacity = cap;
+    }
+    if (count) memcpy(*buffer + *len, data, count);
+    *len = need;
     return 0;
 }
 
@@ -122,42 +144,6 @@ const route_t *find_route(const route_t *routes, size_t route_count, const char 
     return NULL;
 }
 
-int tcp_connect_host(const char *host, const char *port) {
-    struct addrinfo hints, *res = NULL, *rp;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_family = AF_UNSPEC;
-    if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
-    int fd = -1;
-    for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd < 0) continue;
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
-}
-
-int udp_connect_host(const char *host, const char *port) {
-    struct addrinfo hints, *res = NULL, *rp;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_family = AF_UNSPEC;
-    if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
-    int fd = -1;
-    for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd < 0) continue;
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
-}
-
 int set_nonblock(int fd, bool nonblock) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -218,8 +204,8 @@ ssize_t ws_read_frame(uint8_t *in, size_t in_len, size_t *used, uint8_t *out, si
         memcpy(mask, in + pos, 4);
         pos += 4;
     }
-    if (in_len < pos + len) return 0;
     if (len > out_cap) return -1;
+    if (len > in_len - pos) return 0;
     for (uint64_t i = 0; i < len; i++) out[i] = in[pos + i] ^ (masked ? mask[i & 3] : 0);
     *used = pos + (size_t)len;
     return (ssize_t)len;
