@@ -72,11 +72,12 @@ size_t quic_connect_response_encode(const char *error, const quic_metadata_t *me
     capnp_write_struct_ptr(b.buf, (size_t)rp, (size_t)root, 0, 2);
     if (capnp_write_text(&b, (size_t)root, error ? error : "") != 0) return 0;
     if (count) {
-        /* composite list: tag word + count * (0 data + 2 ptr) */
+        /* INLINE_COMPOSITE list: pointer carries the WORD count; the tag word
+         * carries the element count in its offset field (capnp spec). */
         int list = capnp_alloc(&b, 1 + count * 2);
         if (list < 0) return 0;
-        capnp_write_struct_ptr(b.buf, (size_t)list, (size_t)list, 0, 2); /* tag */
-        capnp_write_list_ptr(b.buf, (size_t)root + 8, (size_t)list, 7, (uint32_t)count);
+        capnp_write_struct_ptr(b.buf, (size_t)list, (size_t)list + 8 + (size_t)count * 8, 0, 2);
+        capnp_write_list_ptr(b.buf, (size_t)root + 8, (size_t)list, 7, (uint32_t)(count * 2));
         for (size_t i = 0; i < count; i++) {
             size_t elem = (size_t)list + 8 + i * 16;
             if (capnp_write_text(&b, elem, metadata[i].key) != 0) return 0;

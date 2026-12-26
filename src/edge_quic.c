@@ -70,6 +70,7 @@ typedef struct qstream {
     qstream_kind_t kind;
     int sig_done;
     int version_done;
+    uint8_t req_version[2];
     int head_done;          /* ConnectRequest parsed */
     uint8_t *in;            /* pre-head accumulation */
     size_t in_len, in_cap;
@@ -90,6 +91,8 @@ typedef struct qstream {
     /* edge-bound output */
     uint8_t *out;
     size_t out_len, out_cap, out_sent;
+    uint64_t out_acked;      /* highest acked absolute stream offset */
+    uint64_t out_base;       /* stream offset of out[0] */
     int out_fin;            /* append FIN after out is drained */
     int fin_sent;
     int reset;
@@ -230,10 +233,17 @@ static void qclear(quic_ctx_t *c) {
     c->stream_count = 0;
 }
 
-/* Append bytes to a stream's edge-bound buffer. */
+/* Append bytes to a stream's edge-bound buffer.
+ * ngtcp2 retains vec.base pointers into this buffer until the data is acked
+ * (see ngtcp2_conn_writev_stream docs), so it must never be realloc'd while
+ * any submitted byte is unacked. Grow only when nothing is in flight;
+ * otherwise the caller must backpressure until acks drain the buffer. */
 static int qout_append(qstream_t *s, const uint8_t *data, size_t len, int fin) {
     if (s->out_len + len > QUIC_STREAM_QUEUE_HIGH) return -1;
     if (s->out_len + len > s->out_cap) {
+        int in_flight = s->out_sent > 0 &&
+                        s->out_acked < s->out_base + s->out_sent;
+        if (in_flight) return -1; /* backpressure: retry after acks */
         size_t cap = s->out_cap ? s->out_cap : 4096;
         while (cap < s->out_len + len) cap *= 2;
         uint8_t *next = realloc(s->out, cap);
@@ -372,9 +382,15 @@ static int cb_acked_stream_data_offset(ngtcp2_conn *conn, int64_t stream_id,
     quic_ctx_t *c = user_data;
     qstream_t *s = qfind(c, stream_id);
     if (!s) return 0;
-    /* Our writes advance out_sent synchronously; acks only confirm delivery.
-     * When everything is acked and FIN was sent, the stream can be closed. */
-    (void)offset; (void)datalen;
+    /* ngtcp2 no longer references bytes below offset+datalen; compact them
+     * out of the buffer so long downloads do not grow it without bound. */
+    uint64_t acked = offset + datalen;
+    if (acked > s->out_acked) s->out_acked = acked;
+    if (s->out_len && s->out_acked >= s->out_base + s->out_len) {
+        s->out_base += s->out_len;
+        s->out_len = 0;
+        s->out_sent = 0;
+    }
     return 0;
 }
 
@@ -474,12 +490,10 @@ static int build_origin_request(qstream_t *s, int ws_mode) {
                      "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n");
         if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
         pos += (size_t)n;
-    } else if (s->pooled) {
-        n = snprintf(req + pos, sizeof(req) - pos, "Connection: keep-alive\r\n");
-        if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
-        pos += (size_t)n;
     } else {
-        n = snprintf(req + pos, sizeof(req) - pos, "Connection: close\r\n");
+        /* HTTP/1.1 persists by default; asking for keep-alive lets the origin
+         * keep the socket open so it can be pooled for the next request. */
+        n = snprintf(req + pos, sizeof(req) - pos, "Connection: keep-alive\r\n");
         if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
         pos += (size_t)n;
     }
@@ -1244,6 +1258,8 @@ static int cb_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream
                 LOG_DEBUG("conn=%u quic stream %lld non-01 version %02x%02x (management?)",
                           c->index, (long long)stream_id, s->in[0], s->in[1]);
             }
+            s->req_version[0] = s->in[0];
+            s->req_version[1] = s->in[1];
             memmove(s->in, s->in + 2, s->in_len - 2);
             s->in_len -= 2;
             s->version_done = 1;
@@ -1251,8 +1267,11 @@ static int cb_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream
         size_t msg = capnp_wire_message_size(s->in, s->in_len);
         if (!msg) return 0;
         if (quic_connect_request_decode(s->in, msg, &s->req) != 0) {
-            LOG_ERROR("conn=%u quic stream %lld bad ConnectRequest", c->index,
-                      (long long)stream_id);
+            char hx[1601]; size_t k;
+            for (k = 0; k < msg && k < 800; k++) sprintf(hx + k*2, "%02x", s->in[k]);
+            hx[k*2] = 0;
+            LOG_ERROR("conn=%u quic stream %lld bad ConnectRequest msg=%zu raw=%s",
+                      c->index, (long long)stream_id, msg, hx);
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         memmove(s->in, s->in + msg, s->in_len - msg);
@@ -1336,6 +1355,8 @@ static void pump_origins_quic(quic_ctx_t *c) {
             if (n == 0) continue;
         }
         if (s->origin_fd < 0) continue;
+        if (s->kind == QS_HTTP) {
+        }
         /* flush origin-bound bytes */
         while (s->to_origin_sent < s->to_origin_len) {
             ssize_t n = origin_send(&s->origin, s->to_origin + s->to_origin_sent,
@@ -1352,12 +1373,20 @@ static void pump_origins_quic(quic_ctx_t *c) {
             s->to_origin_sent = 0;
         }
         if (s->client_eof && !s->origin_write_closed && s->to_origin_len == 0 &&
-            !s->origin.tls_handshaking && !(s->kind == QS_VLESS && vless_is_udp(&s->vless))) {
+            !s->origin.tls_handshaking && s->kind != QS_HTTP &&
+            !(s->kind == QS_VLESS && vless_is_udp(&s->vless))) {
+            /* HTTP requests carry their own framing; half-closing here races
+             * the request flush when FIN arrives with the ConnectRequest. */
             shutdown(s->origin_fd, SHUT_WR);
             s->origin_write_closed = 1;
         }
-        /* read origin response */
+        /* read origin response; leave headroom so qout_append can grow the
+         * buffer without hitting the in-flight realloc guard. */
         if (s->out_len - s->out_sent >= QUIC_EDGE_QUEUE_HIGH) continue;
+        if (s->out_len + 32768 > s->out_cap) {
+            int in_flight = s->out_sent > 0 && s->out_acked < s->out_base + s->out_sent;
+            if (in_flight) continue; /* wait for acks to drain before growing */
+        }
         uint8_t buf[16384];
         ssize_t n = origin_recv(&s->origin, buf, sizeof(buf));
         if (n > 0) {
@@ -1406,6 +1435,11 @@ static void flush_edge_streams(quic_ctx_t *c) {
             ngtcp2_conn_shutdown_stream(c->conn, 0, s->id, 0);
             continue;
         }
+        /* Compact consumed bytes before appending more: writev_stream may
+         * retain vec.base until the data is acked, so the buffer must not be
+         * reset or realloc'd while a prefix is still in flight. Compacting
+         * here (between writev calls, before new appends) is safe only when
+         * nothing is in flight; otherwise leave the prefix in place. */
         while (s->out_sent < s->out_len || (s->out_fin && !s->fin_sent)) {
             ngtcp2_vec vec;
             vec.base = s->out + s->out_sent;
@@ -1426,14 +1460,14 @@ static void flush_edge_streams(quic_ctx_t *c) {
                 if (send_packet(c, c->txbuf, (size_t)n) != 0) { c->stopping = 1; return; }
             }
             if (pdatalen > 0) s->out_sent += (size_t)pdatalen;
-            if (flags & NGTCP2_WRITE_STREAM_FLAG_FIN) s->fin_sent = 1;
+            if ((flags & NGTCP2_WRITE_STREAM_FLAG_FIN) && pdatalen == (ngtcp2_ssize)vec.len)
+                s->fin_sent = 1;
             if (n == 0) break;
             if (pdatalen == 0 && !(flags & NGTCP2_WRITE_STREAM_FLAG_FIN)) break;
         }
-        if (s->out_sent == s->out_len && s->out_len) {
-            s->out_len = 0;
-            s->out_sent = 0;
-        }
+        /* Do NOT reset out_len/out_sent here: ngtcp2 keeps vec.base until the
+         * stream data is acknowledged and retransmits from it on loss. The
+         * buffer is reclaimed in cb_acked_stream_data_offset instead. */
     }
 }
 

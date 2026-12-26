@@ -194,18 +194,21 @@ int capnp_read_struct_list(const capnp_reader_t *r, size_t ptr_offset, size_t *l
     }
     if ((lo & 3) != 1 || (hi & 7) != 7) return -1;
     int32_t off_words = (int32_t)lo >> 2;
-    uint32_t n = hi >> 3;
+    /* INLINE_COMPOSITE: the upper 29 bits are the WORD count (excluding the
+     * tag word); the element count lives in the tag word's offset field. */
+    uint32_t word_count = hi >> 3;
     int64_t off = (int64_t)ptr_offset + 8 + (int64_t)off_words * 8;
     if (off < 0 || (size_t)off + 8 > r->seg_len) return -1;
-    /* tag word: a struct pointer with offset 0 describing the element size */
     uint32_t tag_lo = r32(r->seg + (size_t)off);
     uint32_t tag_hi = r32(r->seg + (size_t)off + 4);
     if ((tag_lo & 3) != 0) return -1;
+    uint32_t n = tag_lo >> 2;
     *data_words = (uint16_t)(tag_hi & 0xffff);
     *ptr_count = (uint16_t)(tag_hi >> 16);
     size_t elem_words = (size_t)*data_words + *ptr_count;
     size_t body = (size_t)off + 8;
-    if (n > (r->seg_len - body) / 8 / (elem_words ? elem_words : 1)) return -1;
+    if ((size_t)off + 8 + (size_t)word_count * 8 > r->seg_len) return -1;
+    if (elem_words && (size_t)n * elem_words > word_count) return -1;
     *list_offset = body;
     *count = n;
     return 0;

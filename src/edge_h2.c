@@ -135,6 +135,7 @@ struct stream {
     int origin_adopted;
     int pooled;
     int resp_chunked;
+    int resp_conn_close;
     size_t chunk_remaining;
     int chunk_state;      /* 0=size line 1=data 2=data CRLF 3=trailers */
     char chunk_line[128];
@@ -615,6 +616,9 @@ static int build_h2_headers_from_http(stream_t *s, char *headers, int ws_mode, n
                     s->http_content_length = (size_t)v;
                     snprintf(content_length, cl_cap, "%s", value);
                 }
+            } else if (!strcasecmp(name, "connection")) {
+                for (const char *v = value; *v; v++)
+                    if (strncasecmp(v, "close", 5) == 0) { s->resp_conn_close = 1; break; }
             }
             int keep = !is_control_response_header(name) || is_websocket_client_header(name);
             if (keep) {
@@ -818,12 +822,10 @@ static int send_http_origin_request(stream_t *s, int ws_mode) {
                      "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n");
         if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
         pos += (size_t)n;
-    } else if (s->pooled) {
-        n = snprintf(req + pos, sizeof(req) - pos, "Connection: keep-alive\r\n");
-        if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
-        pos += (size_t)n;
     } else {
-        n = snprintf(req + pos, sizeof(req) - pos, "Connection: close\r\n");
+        /* HTTP/1.1 persists by default; asking for keep-alive lets the origin
+         * keep the socket open so it can be pooled for the next request. */
+        n = snprintf(req + pos, sizeof(req) - pos, "Connection: keep-alive\r\n");
         if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
         pos += (size_t)n;
     }
@@ -1790,7 +1792,7 @@ static int chunked_emit(h2_ctx_t *ctx, stream_t *s, const uint8_t *data, size_t 
  * allows keep-alive and the response was fully framed, else close it. */
 static void http_response_complete(h2_ctx_t *ctx, stream_t *s) {
     int reuse = s->rule_set && s->rule.service == SERVICE_HTTP && !s->http_is_ws &&
-                !s->origin.ssl && s->origin_fd >= 0 &&
+                !s->origin.ssl && s->origin_fd >= 0 && !s->resp_conn_close &&
                 s->rule.origin.keepalive_connections > 0 &&
                 s->rule.origin.keepalive_timeout_ms > 0 &&
                 (s->http_has_content_length || s->resp_chunked);
@@ -1952,9 +1954,23 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
                 } else {
                     LOG_DEBUG("stream %d origin EOF\n", s->id);
                 }
-                if (!s->eof_sent) s->edge_eof_pending = 1;
                 origin_conn_close(&s->origin);
                 s->origin_fd = -1;
+                /* A pooled socket the origin had already closed: retry once
+                 * on a fresh connection, but only when nothing was relayed. */
+                if (s->pooled && s->kind == STREAM_HTTP && !s->response_started &&
+                    !s->origin_headers_done && s->origin_in_len == 0 && !s->reset_pending) {
+                    s->pooled = 0;
+                    s->client_eof = 0;
+                    s->origin_write_closed = 0;
+                    queue_clear(&s->to_origin);
+                    if (connect_origin_adapter(s, s->rule.host, s->rule.port, SOCK_STREAM) == 0 &&
+                        send_http_origin_request(s, s->http_is_ws) == 0) {
+                        LOG_DEBUG("stream %d stale pooled socket; retrying fresh", s->id);
+                        continue;
+                    }
+                }
+                if (!s->eof_sent) s->edge_eof_pending = 1;
             }
         }
     }
@@ -2006,8 +2022,11 @@ static int pump_dials(h2_ctx_t *ctx) {
             }
         }
         if (s->client_eof && !s->origin_write_closed && s->origin_fd >= 0 && !s->to_origin.head &&
-            !s->origin.tls_handshaking &&
+            !s->origin.tls_handshaking && s->kind != STREAM_HTTP &&
             !(s->kind == STREAM_VLESS && vless_is_udp(&s->vless))) {
+            /* HTTP requests carry their own framing (Content-Length / no body);
+             * half-closing here races the request flush when the edge's
+             * END_STREAM arrives in the same poll cycle as dial completion. */
             shutdown(s->origin_fd, SHUT_WR);
             s->origin_write_closed = 1;
         }

@@ -251,8 +251,10 @@ def connect_request(dest, conn_type, metadata):
     b.u16(root, conn_type)
     if metadata:
         lst = b.alloc(1 + len(metadata) * 2)
-        b.struct_ptr(lst, lst, 0, 2)  # tag word
-        b.list_ptr(root + 16, lst, 7, len(metadata))
+        # INLINE_COMPOSITE: tag offset field = element count; list pointer
+        # upper bits = word count (excluding tag)
+        b.struct_ptr(lst, lst + 8 + len(metadata) * 8, 0, 2)  # tag word
+        b.list_ptr(root + 16, lst, 7, len(metadata) * 2)
         for i, (k, v) in enumerate(metadata):
             elem = lst + 8 + i * 16
             b.text(elem, k)
@@ -270,9 +272,9 @@ def parse_connect_response(data):
     meta = {}
     if lo or hi:
         off_words = struct.unpack('<i', struct.pack('<I', lo))[0] >> 2
-        count = hi >> 3
         lst = root + dw * 8 + 8 + 8 + off_words * 8
         tag_lo, tag_hi = struct.unpack('<II', body[lst:lst + 8])
+        count = tag_lo >> 2
         edw, epc = tag_hi & 0xffff, tag_hi >> 16
         for i in range(count):
             elem = lst + 8 + i * (edw + epc) * 8
