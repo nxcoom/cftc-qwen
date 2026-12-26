@@ -1,4 +1,5 @@
 #include "edge_h2.h"
+#include "cloudflare_ca_pem.h"
 #include "net.h"
 #include "fair.h"
 #include "log.h"
@@ -6,8 +7,12 @@
 #include <arpa/inet.h>
 #include <linux/tcp.h>
 #include "capnp_minimal.h"
+#include "config.h"
 #include "control_stream.h"
-#include "json_helper.h"
+#include "edge_quic.h"
+#include "origin.h"
+#include "route.h"
+#include "transport.h"
 #include "util.h"
 #include "vless.h"
 
@@ -15,7 +20,9 @@
 #include <ctype.h>
 #include <nghttp2/nghttp2.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -23,6 +30,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <time.h>
@@ -53,14 +61,20 @@ typedef enum {
     STREAM_HTTP,
     STREAM_WS,
     STREAM_VLESS,
+    STREAM_TCP,      /* raw TCP: WARP ConnectRequest over h2 (proxy-src) */
+    STREAM_STATUS,   /* http_status:NNN service */
+    STREAM_HELLO,    /* hello_world service */
     STREAM_REJECT
 } stream_kind_t;
 
 static const char *const DEFAULT_FEATURES[] = {"allow_remote_config"};
 
 static volatile sig_atomic_t g_shutdown_requested = 0;
+static volatile sig_atomic_t g_force_exit = 0;
 static void handle_shutdown_signal(int signo) {
     (void)signo;
+    /* Second signal: exit immediately, like cloudflared. */
+    if (g_shutdown_requested) _exit(0);
     g_shutdown_requested = 1;
 }
 
@@ -114,6 +128,18 @@ struct stream {
     int http_status;
     char status_text[8];
     size_t h2_unconsumed;
+    /* origin connection (plain fd or TLS) and rule snapshot */
+    origin_conn_t origin;
+    route_t rule;
+    int rule_set;
+    int origin_adopted;
+    int pooled;
+    int resp_chunked;
+    size_t chunk_remaining;
+    int chunk_state;      /* 0=size line 1=data 2=data CRLF 3=trailers */
+    char chunk_line[128];
+    size_t chunk_line_len;
+    char req_host[256];
     uint8_t *ws_in;
     size_t ws_in_capacity;
     size_t ws_in_len;
@@ -136,17 +162,19 @@ typedef struct {
     tunnel_token_t token;
     tunnel_options_t options;
     SSL_CTX *tls_context;
+    origin_runtime_t *origins;
     edge_addr_t edges[MAX_EDGE_ADDRS];
     unsigned edge_in_use[MAX_EDGE_ADDRS];
     size_t edge_count;
     uint8_t client_id[16];
     pthread_mutex_t routes_lock;
     fair_group_t fair;
-    route_t routes[MAX_ROUTES];
-    size_t route_count;
-    int config_version;
+    ingress_config_t config;
+    transport_selector_t selector;
+    pthread_mutex_t selector_lock;
+    atomic_int quic_active;
     atomic_uint network_generation;
-    atomic_int fatal_error;
+    atomic_int fatal_error;   /* 1 = fatal, 2 = quic workers handed over to h2 */
 } tunnel_runtime_t;
 
 typedef struct {
@@ -157,10 +185,7 @@ typedef struct {
 typedef struct {
     SSL *ssl;
     nghttp2_session *session;
-    route_t *routes;
-    size_t route_count;
-    size_t route_capacity;
-    int32_t config_version;
+    ingress_config_t config;
     const char *websockify_path;
     const char *vless_path;
     tunnel_token_t token;
@@ -171,6 +196,7 @@ typedef struct {
     int registered;
     int unregister_acked;
     int stopping;
+    int64_t drain_deadline;
     tunnel_runtime_t *runtime;
     unsigned conn_index;
     resolver_t resolver;
@@ -258,6 +284,20 @@ static int receive_ready(const stream_t *s) {
     return !s->reset_pending && s->h2_unconsumed && s->to_origin.bytes < STREAM_QUEUE_LOW;
 }
 
+/* True while any business stream still has work in flight (origin I/O,
+ * queued bytes, pending EOF). Control/config streams do not block drain. */
+static int has_active_business_streams(const h2_ctx_t *ctx) {
+    for (const stream_t *s = ctx->streams; s; s = s->next) {
+        if (s->kind == STREAM_CONTROL || s->kind == STREAM_CONFIG_UPDATE ||
+            s->kind == STREAM_REJECT || s->reset_pending)
+            continue;
+        if (s->origin_fd >= 0 || s->dial || s->to_origin.bytes || s->to_edge.bytes ||
+            s->edge_data_inflight || (s->edge_eof_pending && !s->eof_sent))
+            return 1;
+    }
+    return 0;
+}
+
 static int has_stream_edge_work(const h2_ctx_t *ctx) {
     for (const stream_t *s = ctx->streams; s; s = s->next) {
         if (!ctx->fair_wait[FAIR_SEND] && !edge_backpressure_active(ctx) && send_ready(ctx, s)) return 1;
@@ -297,6 +337,61 @@ static int queue_flush_fd(byte_queue_t *q, int fd) {
     return 0;
 }
 
+static int queue_flush_origin(byte_queue_t *q, origin_conn_t *conn) {
+    if (!conn->ssl) return queue_flush_fd(q, conn->fd);
+    while (q->head) {
+        q_chunk_t *c = q->head;
+        size_t left = c->len - c->off;
+        ssize_t n = origin_send(conn, c->data + c->off, left);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+            return -1;
+        }
+        if (n == 0) return 0;
+        if (c->datagram && (size_t)n != left) return -1;
+        queue_consume_head(q, (size_t)n);
+    }
+    return 0;
+}
+
+/* Upstream-compatible response header serialization for the h2 transport:
+ * user headers travel base64(name):base64(value) pairs joined by ';' inside
+ * cf-cloudflared-response-headers (unpadded standard base64). */
+static size_t b64_nopad_len(size_t n) { return (n * 8 + 5) / 6; }
+
+static void b64_nopad(const char *in, size_t len, char *out) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned v = (unsigned char)in[i] << 16;
+        if (i + 1 < len) v |= (unsigned char)in[i + 1] << 8;
+        if (i + 2 < len) v |= (unsigned char)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        if (i + 1 < len) out[o++] = tbl[(v >> 6) & 63];
+        if (i + 2 < len) out[o++] = tbl[v & 63];
+    }
+    out[o] = 0;
+}
+
+static int is_control_response_header(const char *name) {
+    return name[0] == ':' || !strncasecmp(name, "cf-int-", 7) ||
+           !strncasecmp(name, "cf-cloudflared-", 15) || !strncasecmp(name, "cf-proxy-", 9);
+}
+
+static int is_websocket_client_header(const char *name) {
+    return !strcasecmp(name, "sec-websocket-accept") || !strcasecmp(name, "connection") ||
+           !strcasecmp(name, "upgrade");
+}
+
+static int is_hop_by_hop(const char *name) {
+    return !strcasecmp(name, "connection") || !strcasecmp(name, "keep-alive") ||
+           !strcasecmp(name, "proxy-authenticate") || !strcasecmp(name, "proxy-authorization") ||
+           !strcasecmp(name, "proxy-connection") || !strcasecmp(name, "te") ||
+           !strcasecmp(name, "trailer") || !strcasecmp(name, "transfer-encoding") ||
+           !strcasecmp(name, "upgrade");
+}
+
 static nghttp2_nv nv_lit(const char *name, const char *value) {
     nghttp2_nv nv;
     nv.name = (uint8_t *)name;
@@ -319,6 +414,7 @@ static stream_t *add_stream(h2_ctx_t *ctx, int32_t id) {
     if (!s) return NULL;
     s->id = id;
     s->origin_fd = -1;
+    s->origin.fd = -1;
     s->resolver = &ctx->resolver;
     s->next = ctx->streams;
     ctx->streams = s;
@@ -339,7 +435,8 @@ static void free_pending_data(h2_ctx_t *ctx, int32_t stream_id) {
 }
 
 static void destroy_stream(stream_t *s) {
-    if (s->origin_fd >= 0) close(s->origin_fd);
+    origin_conn_close(&s->origin);
+    s->origin_fd = -1;
     net_dial_destroy(s->dial);
     queue_clear(&s->to_origin);
     queue_clear(&s->to_edge);
@@ -445,37 +542,16 @@ static int submit_data(h2_ctx_t *ctx, int32_t stream_id, const uint8_t *data, si
     return submit_data_owned(ctx, stream_id, data, len, eof, NULL);
 }
 
-static int submit_status_response_data(h2_ctx_t *ctx, stream_t *s, int status, const uint8_t *data,
-                                       size_t len, int eof) {
-    char *st = s->status_text;
-    snprintf(st, sizeof(s->status_text), "%d", status);
-    nghttp2_nv nva[] = {nv_lit(":status", st)};
-    if (!s->response_started) {
-        int end_stream = eof && len == 0;
-        int rv = nghttp2_submit_headers(ctx->session,
-                                        end_stream ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE,
-                                        s->id, NULL, nva, 1, NULL);
-        if (rv != 0) return -1;
-        s->response_started = 1;
-        if (end_stream) {
-            s->eof_sent = 1;
-            return 0;
-        }
-    }
-
-    if (len && queue_append(&s->to_edge, data, len, 0) != 0) return -1;
-    if (eof) s->edge_eof_pending = 1;
-    return 0;
-}
 
 static int send_response(h2_ctx_t *ctx, stream_t *s, int status, nghttp2_nv *extra, size_t extra_n,
                          int end_stream) {
     char st[8];
     snprintf(st, sizeof(st), "%d", status);
-    nghttp2_nv nva[8];
+    nghttp2_nv nva[10];
     size_t n = 0;
     nva[n++] = nv_lit(":status", st);
-    for (size_t i = 0; i < extra_n && n < 8; i++) nva[n++] = extra[i];
+    nva[n++] = nv_lit("cf-cloudflared-response-meta", "{\"src\":\"cloudflared\"}");
+    for (size_t i = 0; i < extra_n && n < 10; i++) nva[n++] = extra[i];
     int rv = nghttp2_submit_headers(ctx->session, end_stream ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE,
                                     s->id, NULL, nva, n, NULL);
     s->response_started = 1;
@@ -493,22 +569,34 @@ static int maybe_consume_stream(h2_ctx_t *ctx, stream_t *s, int force) {
     return 0;
 }
 
+/* Build the h2 response HEADERS from an origin HTTP/1.1 head, following
+ * cloudflared's http2RespWriter: user headers are serialized into
+ * cf-cloudflared-response-headers, content-length is also a real h2 header,
+ * the meta header says who answered, and 101 becomes 200 (h2 has no 101). */
 static int build_h2_headers_from_http(stream_t *s, char *headers, int ws_mode, nghttp2_nv *nva,
-                                      size_t *nva_len) {
+                                      size_t *nva_len, char **serialized_out,
+                                      char *content_length, size_t cl_cap) {
     char *line_end = strstr(headers, "\r\n");
     if (!line_end) return -1;
     *line_end = 0;
     int status = 502;
     sscanf(headers, "HTTP/%*s %d", &status);
-    if (ws_mode && status == 101) status = 200;
+    s->http_status = status;
+    if (status == 101) status = 200;
 
     char *st = s->status_text;
     snprintf(st, sizeof(s->status_text), "%d", status);
     size_t n = 0;
     nva[n++] = nv_lit(":status", st);
 
+    size_t ser_cap = 4096, ser_len = 0;
+    char *serialized = malloc(ser_cap);
+    if (!serialized) return -1;
+    serialized[0] = 0;
+    content_length[0] = 0;
+
     char *p = line_end + 2;
-    while (*p && n < 64) {
+    while (*p && n < 62) {
         char *e = strstr(p, "\r\n");
         if (!e) break;
         if (e == p) break;
@@ -519,23 +607,42 @@ static int build_h2_headers_from_http(stream_t *s, char *headers, int ws_mode, n
             char *name = p;
             char *value = colon + 1;
             while (*value == ' ' || *value == '\t') value++;
-            if (strcasecmp(name, "content-length") == 0) {
+            if (!strcasecmp(name, "content-length")) {
                 char *endp = NULL;
                 unsigned long long v = strtoull(value, &endp, 10);
                 if (endp && endp != value) {
                     s->http_has_content_length = 1;
                     s->http_content_length = (size_t)v;
+                    snprintf(content_length, cl_cap, "%s", value);
                 }
             }
-            if (strcasecmp(name, "connection") != 0 && strcasecmp(name, "transfer-encoding") != 0 &&
-                strcasecmp(name, "content-length") != 0) {
-                for (char *c = name; *c; c++) *c = (char)tolower((unsigned char)*c);
-                nva[n++] = nv_lit(name, value);
+            int keep = !is_control_response_header(name) || is_websocket_client_header(name);
+            if (keep) {
+                size_t need = ser_len + b64_nopad_len(strlen(name)) +
+                              b64_nopad_len(strlen(value)) + 4;
+                if (need > ser_cap) {
+                    while (ser_cap < need) ser_cap *= 2;
+                    char *grown = realloc(serialized, ser_cap);
+                    if (!grown) { free(serialized); return -1; }
+                    serialized = grown;
+                }
+                if (ser_len) serialized[ser_len++] = ';';
+                b64_nopad(name, strlen(name), serialized + ser_len);
+                ser_len += strlen(serialized + ser_len);
+                serialized[ser_len++] = ':';
+                b64_nopad(value, strlen(value), serialized + ser_len);
+                ser_len += strlen(serialized + ser_len);
+                serialized[ser_len] = 0;
             }
         }
         p = e + 2;
     }
+    if (content_length[0]) nva[n++] = nv_lit("content-length", content_length);
+    nva[n++] = nv_lit("cf-cloudflared-response-headers", serialized);
+    nva[n++] = nv_lit("cf-cloudflared-response-meta", "{\"src\":\"origin\"}");
+    *serialized_out = serialized;
     *nva_len = n;
+    (void)ws_mode;
     return 0;
 }
 
@@ -566,8 +673,12 @@ static void scan_http_content_length(stream_t *s, const char *headers) {
 static int submit_h2_headers_from_http(h2_ctx_t *ctx, stream_t *s, char *headers, int ws_mode) {
     nghttp2_nv nva[64];
     size_t n = 0;
-    if (build_h2_headers_from_http(s, headers, ws_mode, nva, &n) != 0) return -1;
+    char *serialized = NULL;
+    char content_length[64];
+    if (build_h2_headers_from_http(s, headers, ws_mode, nva, &n, &serialized,
+                                   content_length, sizeof(content_length)) != 0) return -1;
     int rv = nghttp2_submit_headers(ctx->session, NGHTTP2_FLAG_NONE, s->id, NULL, nva, n, NULL);
+    free(serialized);
     s->response_started = 1;
     return rv == 0 ? 0 : -1;
 }
@@ -617,119 +728,49 @@ static int path_matches_prefix(const char *path, const char *prefix) {
     return next == 0 || next == '/' || next == '?' || next == '#';
 }
 
-static const char *skip_ws(const char *p, const char *end) {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
-    return p;
-}
-
-static int parse_service_url(const char *service, route_t *r) {
-    const char *scheme_end = strstr(service, "://");
-    if (!scheme_end) return -1;
-    size_t scheme_len = (size_t)(scheme_end - service);
-    if (scheme_len == 4 && strncasecmp(service, "http", 4) == 0) {
-        r->method = ROUTE_HTTP;
-    } else {
-        return -1;
-    }
-
-    const char *hp = scheme_end + 3;
-    const char *path = strchr(hp, '/');
-    size_t hp_len = path ? (size_t)(path - hp) : strlen(hp);
-    if (hp_len == 0 || hp_len >= 300) return -1;
-
-    const char *colon = NULL;
-    for (const char *p = hp; p < hp + hp_len; p++) {
-        if (*p == ':') colon = p;
-    }
-    size_t host_len = colon ? (size_t)(colon - hp) : hp_len;
-    if (host_len == 0 || host_len >= sizeof(r->host)) return -1;
-    memcpy(r->host, hp, host_len);
-    r->host[host_len] = 0;
-
-    const char *port = NULL;
-    char default_port[4];
-    if (colon && colon + 1 < hp + hp_len) {
-        port = colon + 1;
-        size_t port_len = (size_t)(hp + hp_len - port);
-        if (port_len == 0 || port_len >= sizeof(r->port)) return -1;
-        memcpy(r->port, port, port_len);
-        r->port[port_len] = 0;
-    } else {
-        snprintf(default_port, sizeof(default_port), "%d", 80);
-        snprintf(r->port, sizeof(r->port), "%s", default_port);
-    }
-    return 0;
-}
-
+/* Apply an edge-pushed configuration. The parsed rules are shared with all
+ * HA workers through runtime->config; the per-connection copy is refreshed at
+ * the start of each stream. Rejection keeps the previous configuration. */
 static int apply_remote_config(h2_ctx_t *ctx, const uint8_t *data, size_t len, int *version_out,
                                char *err, size_t err_len) {
-    const char *json = (const char *)data;
-    const char *end = json + len;
-    int version = 0;
-    json_int_in_range(json, end, "version", &version);
-    if (version_out) *version_out = version;
-
-    const char *ing = find_json_key(json, end, "ingress");
-    if (!ing) {
-        snprintf(err, err_len, "missing ingress");
+    /* Heap-allocated: ingress_config_t is large and worker stacks are 1 MiB. */
+    ingress_config_t *next = calloc(1, sizeof(*next));
+    if (!next) {
+        snprintf(err, err_len, "out of memory");
         return -1;
     }
-    ing = memchr(ing, '[', (size_t)(end - ing));
-    if (!ing) {
-        snprintf(err, err_len, "missing ingress array");
-        return -1;
-    }
-    const char *arr_end = json_matching(ing, end, '[', ']');
-    if (!arr_end) {
-        snprintf(err, err_len, "unterminated ingress array");
-        return -1;
-    }
-
-    route_t next[MAX_ROUTES];
-    size_t next_count = 0;
-    const char *p = ing + 1;
-    while (p < arr_end) {
-        p = skip_ws(p, arr_end);
-        if (p >= arr_end || *p == ']') break;
-        if (*p != '{') {
-            p++;
-            continue;
-        }
-        const char *obj_end = json_matching(p, arr_end, '{', '}');
-        if (!obj_end) break;
-
-        char hostname[256] = {0};
-        char service[512] = {0};
-        if (json_string_in_range(p, obj_end, "service", service, sizeof(service)) == 0 &&
-            json_string_in_range(p, obj_end, "hostname", hostname, sizeof(hostname)) == 0) {
-            route_t r;
-            memset(&r, 0, sizeof(r));
-            snprintf(r.domain, sizeof(r.domain), "%s", hostname);
-            if (parse_service_url(service, &r) == 0) {
-                if (next_count < ctx->route_capacity) {
-                    next[next_count++] = r;
-                    LOG_INFO("remote route: %s -> http://%s:%s\n", r.domain, r.host,
-                            r.port);
-                }
-            }
-        }
-        p = obj_end;
-    }
-
     pthread_mutex_lock(&ctx->runtime->routes_lock);
-    if (version < ctx->runtime->config_version) {
-        if (version_out) *version_out = ctx->runtime->config_version;
+    next->defaults = ctx->runtime->config.defaults;
+    next->version = ctx->runtime->config.version;
+    pthread_mutex_unlock(&ctx->runtime->routes_lock);
+    int version = next->version;
+    if (config_parse_remote((const char *)data, len, next, &version, err, err_len) != 0) {
+        ingress_clear(next);
+        free(next);
+        if (version_out) *version_out = version;
+        return -1;
+    }
+    pthread_mutex_lock(&ctx->runtime->routes_lock);
+    if (version <= ctx->runtime->config.version) {
+        version = ctx->runtime->config.version;
+        /* Another worker already applied this (or a newer) config: keep it,
+         * and sync this connection's copy instead of freeing an empty
+         * replacement. */
+        ingress_clear(next);
+        *next = ctx->runtime->config;
         pthread_mutex_unlock(&ctx->runtime->routes_lock);
+        ctx->config = *next;
+        free(next);
+        if (version_out) *version_out = version;
         return 0;
     }
-    memcpy(ctx->runtime->routes, next, next_count * sizeof(next[0]));
-    ctx->runtime->route_count = next_count;
-    ctx->runtime->config_version = version;
+    ingress_clear(&ctx->runtime->config);
+    ctx->runtime->config = *next;
     pthread_mutex_unlock(&ctx->runtime->routes_lock);
-    memcpy(ctx->routes, next, next_count * sizeof(next[0]));
-    ctx->route_count = next_count;
-    ctx->config_version = version;
-    LOG_INFO("applied remote config version=%d routes=%zu\n", version, next_count);
+    ctx->config = *next;
+    free(next);
+    if (version_out) *version_out = version;
+    LOG_INFO("applied remote config version=%d routes=%zu\n", version, ctx->config.count);
     return 0;
 }
 
@@ -738,9 +779,9 @@ static void append_origin_request_header(char *buf, size_t cap, size_t *pos, con
     if (!name || !value || !*name) return;
     if (name[0] == ':') return;
     if (strcasecmp(name, HEADER_UPGRADE) == 0 || strcasecmp(name, HEADER_TCP_SRC) == 0) return;
-    if (strcasecmp(name, "connection") == 0 || strcasecmp(name, "keep-alive") == 0 ||
-        strcasecmp(name, "proxy-connection") == 0 || strcasecmp(name, "transfer-encoding") == 0)
-        return;
+    if (is_hop_by_hop(name)) return;
+    if (!strcasecmp(name, "host")) return; /* synthesized from httpHostHeader/authority */
+    if (!strcasecmp(name, "cookie")) return; /* merged into one line below */
     int n = snprintf(buf + *pos, cap - *pos, "%s: %s\r\n", name, value);
     if (n > 0 && (size_t)n < cap - *pos) *pos += (size_t)n;
 }
@@ -758,17 +799,46 @@ static int send_http_origin_request(stream_t *s, int ws_mode) {
     int n = snprintf(req + pos, sizeof(req) - pos, "%s %s HTTP/1.1\r\n", method, path);
     if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
     pos += (size_t)n;
-    if (host) {
-        n = snprintf(req + pos, sizeof(req) - pos, "Host: %s\r\n", host);
+    const char *host_header = host;
+    if (s->rule_set && s->rule.origin.http_host_header[0]) {
+        host_header = s->rule.origin.http_host_header;
+        if (host) {
+            n = snprintf(req + pos, sizeof(req) - pos, "X-Forwarded-Host: %s\r\n", host);
+            if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
+            pos += (size_t)n;
+        }
+    }
+    if (host_header) {
+        n = snprintf(req + pos, sizeof(req) - pos, "Host: %s\r\n", host_header);
         if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
         pos += (size_t)n;
     }
     if (ws_mode) {
-        n = snprintf(req + pos, sizeof(req) - pos, "Connection: Upgrade\r\nUpgrade: websocket\r\n");
+        n = snprintf(req + pos, sizeof(req) - pos,
+                     "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n");
+        if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
+        pos += (size_t)n;
+    } else if (s->pooled) {
+        n = snprintf(req + pos, sizeof(req) - pos, "Connection: keep-alive\r\n");
         if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
         pos += (size_t)n;
     } else {
         n = snprintf(req + pos, sizeof(req) - pos, "Connection: close\r\n");
+        if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
+        pos += (size_t)n;
+    }
+    /* Merge multiple Cookie headers into one line, like cloudflared. */
+    char cookies[2048];
+    size_t cookie_len = 0;
+    cookies[0] = 0;
+    for (size_t i = 0; i < s->header_count; i++) {
+        if (strcasecmp(s->headers[i].name, "cookie") != 0) continue;
+        int cn = snprintf(cookies + cookie_len, sizeof(cookies) - cookie_len, "%s%s",
+                          cookie_len ? "; " : "", s->headers[i].value);
+        if (cn > 0 && (size_t)cn < sizeof(cookies) - cookie_len) cookie_len += (size_t)cn;
+    }
+    if (cookie_len) {
+        n = snprintf(req + pos, sizeof(req) - pos, "Cookie: %s\r\n", cookies);
         if (n <= 0 || (size_t)n >= sizeof(req) - pos) return -1;
         pos += (size_t)n;
     }
@@ -836,10 +906,40 @@ static int connect_origin_adapter(void *user_data, const char *host, const char 
     return s->dial ? 0 : -1;
 }
 
+/* Synchronous AF_UNIX dial: local socket paths need no DNS. */
+static int dial_unix(const char *path) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) return -1;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    set_nonblock(fd, true);
+    return fd;
+}
+
+/* Attach a connected fd to the stream's origin connection, starting the TLS
+ * handshake for https/wss/unix+tls services. */
+static int stream_adopt_origin(h2_ctx_t *ctx, stream_t *s, int fd) {
+    if (origin_conn_adopt(ctx->runtime->origins, &s->origin, fd, &s->rule, s->req_host) != 0) {
+        close(fd);
+        return -1;
+    }
+    s->origin_fd = fd;
+    s->origin_adopted = 1;
+    if (!s->origin.ssl) net_tcp_keepalive(fd);
+    return 0;
+}
+
 static void fail_stream(h2_ctx_t *ctx, stream_t *s) {
     if (s->reset_pending) return;
     s->reset_pending = 1;
-    if (s->origin_fd >= 0) close(s->origin_fd);
+    origin_conn_close(&s->origin);
     s->origin_fd = -1;
     net_dial_destroy(s->dial);
     s->dial = NULL;
@@ -887,15 +987,56 @@ static void enforce_edge_budget(h2_ctx_t *ctx) {
 }
 
 static int start_stream(h2_ctx_t *ctx, stream_t *s) {
+    /* During graceful drain, refuse new business streams; the control stream
+     * must still complete its unregister exchange. */
+    if (ctx->drain_deadline) {
+        char *up = header_value(s->headers, s->header_count, HEADER_UPGRADE);
+        if (!up || strcasecmp(up, "control-stream") != 0) {
+            s->kind = STREAM_REJECT;
+            nghttp2_submit_rst_stream(ctx->session, NGHTTP2_FLAG_NONE, s->id,
+                                      NGHTTP2_REFUSED_STREAM);
+            return 0;
+        }
+    }
     pthread_mutex_lock(&ctx->runtime->routes_lock);
-    ctx->route_count = ctx->runtime->route_count;
-    ctx->config_version = ctx->runtime->config_version;
-    memcpy(ctx->routes, ctx->runtime->routes, ctx->route_count * sizeof(route_t));
+    ctx->config = ctx->runtime->config;
     pthread_mutex_unlock(&ctx->runtime->routes_lock);
     char *internal = header_value(s->headers, s->header_count, HEADER_UPGRADE);
     char *host = header_value(s->headers, s->header_count, ":authority");
     if (!host) host = header_value(s->headers, s->header_count, "host");
     char *path = header_value(s->headers, s->header_count, ":path");
+
+    /* cloudflared's h2 request classification order: update-configuration,
+     * websocket, TCP (cf-cloudflared-proxy-src), control-stream, plain HTTP. */
+    if (internal && strcasecmp(internal, "update-configuration") == 0) {
+        s->kind = STREAM_CONFIG_UPDATE;
+        LOG_DEBUG("configuration update stream %d opened\n", s->id);
+        return send_response(ctx, s, 200, NULL, 0, 0);
+    }
+
+    int ws_mode = internal && strcasecmp(internal, "websocket") == 0;
+    char *tcp_src = header_value(s->headers, s->header_count, HEADER_TCP_SRC);
+
+    if (!ws_mode && tcp_src &&
+        !(internal && strcasecmp(internal, "control-stream") == 0)) {
+        /* WARP-style raw TCP connect: the request head carries the origin
+         * destination as "host:port" in the path/authority. */
+        const route_t *tr = route_match(&ctx->config, host ? host : "", path ? path : "/");
+        if (!tr || (tr->service != SERVICE_TCP && tr->service != SERVICE_TCP_WS)) {
+            s->kind = STREAM_REJECT;
+            return send_response(ctx, s, 502, NULL, 0, 1);
+        }
+        s->rule = *tr;
+        s->rule_set = 1;
+        if (host) snprintf(s->req_host, sizeof(s->req_host), "%s", host);
+        s->kind = STREAM_TCP;
+        if (connect_origin_adapter(s, tr->host, tr->port, SOCK_STREAM) != 0) {
+            s->kind = STREAM_REJECT;
+            return send_response(ctx, s, 502, NULL, 0, 1);
+        }
+        LOG_DEBUG("tcp stream %d: %s -> %s:%s\n", s->id, tr->domain, tr->host, tr->port);
+        return send_response(ctx, s, 200, NULL, 0, 0);
+    }
 
     if (internal && strcasecmp(internal, "control-stream") == 0) {
         s->kind = STREAM_CONTROL;
@@ -923,14 +1064,7 @@ static int start_stream(h2_ctx_t *ctx, stream_t *s) {
         return submit_data(ctx, s->id, reg, reg_len, 0);
     }
 
-    if (internal && strcasecmp(internal, "update-configuration") == 0) {
-        s->kind = STREAM_CONFIG_UPDATE;
-        LOG_DEBUG("configuration update stream %d opened\n", s->id);
-        return send_response(ctx, s, 200, NULL, 0, 0);
-    }
-
-    int ws_mode = internal && strcasecmp(internal, "websocket") == 0;
-    const route_t *hr = find_route(ctx->routes, ctx->route_count, host, ROUTE_HTTP);
+    const route_t *hr = route_match(&ctx->config, host ? host : "", path ? path : "/");
     if (hr) {
         if (path_matches_prefix(path, ctx->vless_path)) {
             if (!ws_mode) {
@@ -980,9 +1114,73 @@ static int start_stream(h2_ctx_t *ctx, stream_t *s) {
             return send_response(ctx, s, 200, extra, 3, 0);
         }
 
-        if (connect_origin_adapter(s, hr->host, hr->port, SOCK_STREAM) != 0) {
-            s->kind = STREAM_REJECT;
-            return send_response(ctx, s, 502, NULL, 0, 1);
+        s->rule = *hr;
+        s->rule_set = 1;
+        if (host) snprintf(s->req_host, sizeof(s->req_host), "%s", host);
+
+        if (hr->service == SERVICE_STATUS) {
+            s->kind = STREAM_STATUS;
+            nghttp2_nv extra[] = {nv_lit("content-length", "0")};
+            return send_response(ctx, s, hr->status_code, extra, 1, 1);
+        }
+        if (hr->service == SERVICE_HELLO) {
+            s->kind = STREAM_HELLO;
+            nghttp2_nv extra[] = {nv_lit("content-type", "text/plain; charset=utf-8"),
+                                  nv_lit("content-length", "11")};
+            if (send_response(ctx, s, 200, extra, 2, 0) != 0) return -1;
+            return submit_data(ctx, s->id, (const uint8_t *)"hello world", 11, 1);
+        }
+        if (hr->service == SERVICE_TCP || hr->service == SERVICE_TCP_WS) {
+            /* ssh/rdp/smb/tcp eyeballs arrive as WebSocket upgrades; the
+             * origin receives decoded bytes and replies are re-framed. */
+            if (!ws_mode) {
+                s->kind = STREAM_REJECT;
+                return send_response(ctx, s, 502, NULL, 0, 1);
+            }
+            char *key = header_value(s->headers, s->header_count, "sec-websocket-key");
+            if (!key) {
+                s->kind = STREAM_REJECT;
+                return send_response(ctx, s, 404, NULL, 0, 1);
+            }
+            if (connect_origin_adapter(s, hr->host, hr->port, SOCK_STREAM) != 0) {
+                s->kind = STREAM_REJECT;
+                return send_response(ctx, s, 502, NULL, 0, 1);
+            }
+            char accept[128];
+            websocket_accept(key, accept, sizeof(accept));
+            nghttp2_nv extra[] = {nv_lit("connection", "Upgrade"),
+                                  nv_lit("upgrade", "websocket"),
+                                  nv_lit("sec-websocket-accept", accept)};
+            s->kind = STREAM_WS;
+            LOG_DEBUG("tcp-over-ws stream %d: %s -> %s:%s\n", s->id, hr->domain, hr->host, hr->port);
+            return send_response(ctx, s, 200, extra, 3, 0);
+        }
+        if (hr->service == SERVICE_UNIX || hr->service == SERVICE_UNIX_TLS) {
+            int fd = dial_unix(hr->host);
+            if (fd < 0 || stream_adopt_origin(ctx, s, fd) != 0) {
+                s->kind = STREAM_REJECT;
+                return send_response(ctx, s, 502, NULL, 0, 1);
+            }
+        } else {
+            /* Plain HTTP origins may reuse a pooled keep-alive connection. */
+            int pooled_fd = -1;
+            if (hr->service == SERVICE_HTTP && !ws_mode)
+                pooled_fd = origin_pool_take(ctx->runtime->origins, hr->host, hr->port,
+                                             hr->origin.keepalive_timeout_ms);
+            if (pooled_fd >= 0) {
+                if (stream_adopt_origin(ctx, s, pooled_fd) != 0) {
+                    s->kind = STREAM_REJECT;
+                    return send_response(ctx, s, 502, NULL, 0, 1);
+                }
+                s->pooled = 1;
+            } else {
+                int timeout = hr->origin.connect_timeout_ms >= 0 ? hr->origin.connect_timeout_ms : 30000;
+                s->dial = net_dial_start(s->resolver, hr->host, hr->port, SOCK_STREAM, timeout);
+                if (!s->dial) {
+                    s->kind = STREAM_REJECT;
+                    return send_response(ctx, s, 502, NULL, 0, 1);
+                }
+            }
         }
         s->kind = STREAM_HTTP;
         s->http_is_ws = ws_mode;
@@ -1137,7 +1335,8 @@ static int on_data_chunk_recv_cb(nghttp2_session *session, uint8_t flags, int32_
             memmove(s->ctrl_in, s->ctrl_in + msg, s->ctrl_in_len - msg);
             s->ctrl_in_len -= msg;
         }
-    } else if (s->kind == STREAM_HTTP && (s->origin_fd >= 0 || s->dial)) {
+    } else if ((s->kind == STREAM_HTTP || s->kind == STREAM_TCP) &&
+               (s->origin_fd >= 0 || s->dial)) {
         s->h2_unconsumed += len;
         if (s->to_origin.bytes + len > STREAM_QUEUE_HIGH) {
             LOG_DEBUG("stream %d origin queue overflow: queued=%zu incoming=%zu\n", s->id,
@@ -1169,7 +1368,7 @@ static int on_data_chunk_recv_cb(nghttp2_session *session, uint8_t flags, int32_
                          version);
             } else {
                 snprintf(resp, sizeof(resp), "{\"latestAppliedVersion\":%d,\"err\":\"%s\"}\n",
-                         ctx->config_version, err);
+                         ctx->config.version, err);
             }
             submit_data(ctx, s->id, (const uint8_t *)resp, strlen(resp), 1);
         }
@@ -1183,10 +1382,8 @@ static int on_data_chunk_recv_cb(nghttp2_session *session, uint8_t flags, int32_
             LOG_DEBUG("stream %d websocket frame buffer overflow: buffered=%zu incoming=%zu\n",
                     s->id, s->ws_in_len, len);
             s->ws_in_len = 0;
-            if (s->origin_fd >= 0) {
-                close(s->origin_fd);
-                s->origin_fd = -1;
-            }
+            origin_conn_close(&s->origin);
+            s->origin_fd = -1;
             fail_stream(ctx, s);
             return 0;
         }
@@ -1203,7 +1400,7 @@ static int on_data_chunk_recv_cb(nghttp2_session *session, uint8_t flags, int32_
             if (n < 0 || opcode == 0x8) {
                 if (n < 0) fail_stream(ctx, s);
                 else {
-                    if (s->origin_fd >= 0) close(s->origin_fd);
+                    origin_conn_close(&s->origin);
                     s->origin_fd = -1;
                     net_dial_destroy(s->dial); s->dial = NULL;
                     queue_clear(&s->to_origin);
@@ -1450,7 +1647,7 @@ static void graceful_shutdown_control(h2_ctx_t *ctx, int edge_fd) {
 
 static int edge_wait(tunnel_runtime_t *runtime, int fd, short events, int64_t deadline,
                      unsigned generation) {
-    while (!g_shutdown_requested && !atomic_load(&runtime->fatal_error)) {
+    while (!g_shutdown_requested && atomic_load(&runtime->fatal_error) != 1) {
         if (atomic_load(&runtime->network_generation) != generation) { errno = ENETRESET; return -1; }
         int64_t remaining = deadline - monotonic_ms();
         if (remaining <= 0) { errno = ETIMEDOUT; return -1; }
@@ -1477,9 +1674,8 @@ static int tls_connect_edge(tunnel_runtime_t *runtime, const edge_addr_t *addr,
     net_edge_send_buffer(fd);
     SSL *ssl = SSL_new(runtime->tls_context);
     if (!ssl) { close(fd); return -1; }
-    const unsigned char alpn[] = {2, 'h', '2'};
     if (SSL_set_fd(ssl, fd) != 1 || SSL_set_tlsext_host_name(ssl, EDGE_SNI) != 1 ||
-        SSL_set_alpn_protos(ssl, alpn, sizeof(alpn)) != 0) goto fail;
+        SSL_set1_host(ssl, EDGE_SNI) != 1) goto fail;
     SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
     int64_t deadline = monotonic_ms() + 15000;
     for (;;) {
@@ -1487,7 +1683,8 @@ static int tls_connect_edge(tunnel_runtime_t *runtime, const edge_addr_t *addr,
         if (n == 1) break;
         int error = SSL_get_error(ssl, n);
         if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
-            LOG_ERROR("conn=%u TLS handshake failed ssl_error=%d", index, error);
+            LOG_ERROR("conn=%u TLS handshake failed ssl_error=%d verify=%ld", index, error,
+                      SSL_get_verify_result(ssl));
             goto fail;
         }
         if (edge_wait(runtime, fd, error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
@@ -1496,16 +1693,6 @@ static int tls_connect_edge(tunnel_runtime_t *runtime, const edge_addr_t *addr,
             goto fail;
         }
     }
-    const unsigned char *proto = NULL;
-    unsigned int proto_len = 0;
-    SSL_get0_alpn_selected(ssl, &proto, &proto_len);
-    if (proto_len && (proto_len != 2 || memcmp(proto, "h2", 2))) {
-        LOG_ERROR("conn=%u edge did not negotiate ALPN h2", index);
-        goto fail;
-    }
-    /* Some tunnel edge listeners omit ALPN. They still speak the reverse
-     * HTTP/2 protocol, validated by nghttp2's client preface/settings parser. */
-    if (!proto_len) LOG_DEBUG("conn=%u edge omitted ALPN; using tunnel HTTP/2 framing", index);
     *out_ssl = ssl;
     return fd;
 fail:
@@ -1538,6 +1725,109 @@ static int init_h2(h2_ctx_t *ctx) {
     return nghttp2_submit_settings(ctx->session, NGHTTP2_FLAG_NONE, iv, 2);
 }
 
+/* Consume decoded response body bytes into the edge queue. Returns 0 ok,
+ * -1 queue full. *done is set when the response body is complete. */
+static int http_body_emit(h2_ctx_t *ctx, stream_t *s, const uint8_t *data, size_t len, int *done) {
+    (void)ctx;
+    *done = 0;
+    if (s->http_has_content_length) {
+        size_t remaining = s->http_content_length - s->http_body_sent;
+        if (len > remaining) len = remaining;
+        s->http_body_sent += len;
+        *done = s->http_body_sent >= s->http_content_length;
+    }
+    if (len && queue_append(&s->to_edge, data, len, 0) != 0) return -1;
+    if (*done) s->edge_eof_pending = 1;
+    return 0;
+}
+
+/* Incremental chunked-transfer decoding. Returns 0 ok, -1 malformed/full. */
+static int chunked_emit(h2_ctx_t *ctx, stream_t *s, const uint8_t *data, size_t len, int *done) {
+    *done = 0;
+    size_t i = 0;
+    while (i < len) {
+        if (s->chunk_state == 0 || s->chunk_state == 3) {
+            /* size line (or trailer line): accumulate until CRLF */
+            while (i < len && data[i] != '\n') {
+                if (s->chunk_line_len + 1 >= sizeof(s->chunk_line)) return -1;
+                s->chunk_line[s->chunk_line_len++] = (char)data[i++];
+            }
+            if (i >= len) return 0;
+            i++; /* '\n' */
+            size_t ll = s->chunk_line_len;
+            if (ll && s->chunk_line[ll - 1] == '\r') ll--;
+            s->chunk_line[ll] = 0;
+            s->chunk_line_len = 0;
+            if (s->chunk_state == 3) {
+                if (ll == 0) { *done = 1; s->edge_eof_pending = 1; return 0; }
+                continue; /* trailer header line: drop */
+            }
+            char *semi = strchr(s->chunk_line, ';');
+            if (semi) *semi = 0;
+            char *endp = NULL;
+            unsigned long long sz = strtoull(s->chunk_line, &endp, 16);
+            if (!endp || endp == s->chunk_line) return -1;
+            if (sz == 0) { s->chunk_state = 3; continue; }
+            s->chunk_remaining = (size_t)sz;
+            s->chunk_state = 1;
+        } else if (s->chunk_state == 1) {
+            size_t take = len - i;
+            if (take > s->chunk_remaining) take = s->chunk_remaining;
+            if (take && queue_append(&s->to_edge, data + i, take, 0) != 0) return -1;
+            i += take;
+            s->chunk_remaining -= take;
+            if (!s->chunk_remaining) s->chunk_state = 2;
+        } else { /* state 2: CRLF after chunk data */
+            if (data[i] == '\r') { i++; continue; }
+            if (data[i] == '\n') { i++; s->chunk_state = 0; continue; }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Finish a completed HTTP response: reuse the origin socket when the rule
+ * allows keep-alive and the response was fully framed, else close it. */
+static void http_response_complete(h2_ctx_t *ctx, stream_t *s) {
+    int reuse = s->rule_set && s->rule.service == SERVICE_HTTP && !s->http_is_ws &&
+                !s->origin.ssl && s->origin_fd >= 0 &&
+                s->rule.origin.keepalive_connections > 0 &&
+                s->rule.origin.keepalive_timeout_ms > 0 &&
+                (s->http_has_content_length || s->resp_chunked);
+    if (reuse) {
+        int fd = s->origin_fd;
+        s->origin_fd = -1;
+        s->origin.fd = -1;
+        origin_pool_put(ctx->runtime->origins, s->rule.host, s->rule.port, fd,
+                        s->rule.origin.keepalive_timeout_ms, s->rule.origin.keepalive_connections);
+    } else {
+        origin_conn_close(&s->origin);
+        s->origin_fd = -1;
+    }
+}
+
+static void scan_http_response_head(stream_t *s, const char *headers) {
+    scan_http_content_length(s, headers);
+    const char *p = strstr(headers, "\r\n");
+    if (!p) return;
+    p += 2;
+    while (*p) {
+        const char *e = strstr(p, "\r\n");
+        if (!e || e == p) break;
+        const char *colon = memchr(p, ':', (size_t)(e - p));
+        if (colon && (size_t)(colon - p) == strlen("transfer-encoding") &&
+            strncasecmp(p, "transfer-encoding", strlen("transfer-encoding")) == 0) {
+            const char *value = colon + 1;
+            while (*value == ' ' || *value == '\t') value++;
+            if (strncasecmp(value, "chunked", 7) == 0) {
+                s->resp_chunked = 1;
+                s->http_has_content_length = 0; /* chunked beats content-length */
+            }
+        }
+        p = e + 2;
+    }
+}
+
 static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_streams, int base,
                          int nfds) {
     size_t queued = total_edge_queue_bytes(ctx);
@@ -1545,9 +1835,10 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
     for (int idx = base; idx < nfds; idx++) {
         stream_t *s = poll_streams[idx];
         if (!s || s->origin_fd < 0 || s->origin_fd != pfds[idx].fd) continue;
+        if (s->origin.tls_handshaking) continue;
 
         if ((pfds[idx].revents & POLLOUT) && s->to_origin.head) {
-            if (queue_flush_fd(&s->to_origin, s->origin_fd) != 0) {
+            if (queue_flush_origin(&s->to_origin, &s->origin) != 0) {
                 fail_stream(ctx, s);
                 continue;
             }
@@ -1559,7 +1850,7 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
             size_t capacity = origin_read_capacity(ctx, s, global_room);
             if (!capacity) continue;
             size_t before = s->to_edge.bytes;
-            ssize_t n = recv(s->origin_fd, buf, capacity, 0);
+            ssize_t n = origin_recv(&s->origin, buf, capacity);
             if (n > 0) {
                 if (s->kind == STREAM_WS) {
                     if (send_ws_binary_h2(ctx, s, buf, (size_t)n) != 0) {
@@ -1579,7 +1870,7 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
                     if (buffer_append(&s->origin_in, &s->origin_in_len, &s->origin_in_capacity, ORIGIN_BUFFER_LIMIT, buf, (size_t)n) != 0) {
                         send_response(ctx, s, 502, NULL, 0, 1);
                         s->eof_sent = 1;
-                        close(s->origin_fd);
+                        origin_conn_close(&s->origin);
                         s->origin_fd = -1;
                         continue;
                     }
@@ -1596,63 +1887,54 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
                         char hdrbuf[ORIGIN_BUFFER_LIMIT + 1];
                         memcpy(hdrbuf, s->origin_in, header_len);
                         hdrbuf[header_len] = 0;
-                        scan_http_content_length(s, hdrbuf);
+                        scan_http_response_head(s, hdrbuf);
                         size_t body_len = s->origin_in_len - header_len;
-                        if (!s->http_is_ws && s->http_has_content_length &&
-                            body_len > s->http_content_length) {
-                            body_len = s->http_content_length;
-                        }
+                        const uint8_t *body = s->origin_in + header_len;
                         if (s->http_is_ws) {
                             if (submit_h2_headers_from_http(ctx, s, hdrbuf, 1) != 0 ||
-                                (body_len && queue_append(&s->to_edge, s->origin_in + header_len, body_len, 0) != 0)) {
+                                (body_len && queue_append(&s->to_edge, body, body_len, 0) != 0)) {
                                 fail_stream(ctx, s); continue;
                             }
                         } else {
                             parse_http_status(s, hdrbuf);
-                            int done =
-                                s->http_has_content_length && body_len >= s->http_content_length;
-                            if (body_len) {
-                                if (submit_status_response_data(ctx, s, s->http_status,
-                                                                s->origin_in + header_len, body_len,
-                                                                done) != 0) {
-                                    LOG_DEBUG("stream %d http edge queue full\n", s->id);
-                                    fail_stream(ctx, s);
-                                    continue;
-                                }
-                                s->http_body_sent += body_len;
-                            } else if (s->http_has_content_length && s->http_content_length == 0) {
-                                if (submit_status_response_data(ctx, s, s->http_status, NULL, 0, 1) != 0) {
-                                    fail_stream(ctx, s);
-                                    continue;
-                                }
-                                done = 1;
-                            } else if (submit_status_response_data(ctx, s, s->http_status, NULL, 0, 0) != 0) {
+                            int done = 0;
+                            if (submit_h2_headers_from_http(ctx, s, hdrbuf, 0) != 0) {
                                 fail_stream(ctx, s); continue;
                             }
-                            if (done) {
-                                close(s->origin_fd);
-                                s->origin_fd = -1;
+                            if (s->resp_chunked) {
+                                if (chunked_emit(ctx, s, body, body_len, &done) != 0) {
+                                    fail_stream(ctx, s); continue;
+                                }
+                            } else if (http_body_emit(ctx, s, body, body_len, &done) != 0) {
+                                LOG_DEBUG("stream %d http edge queue full\n", s->id);
+                                fail_stream(ctx, s);
+                                continue;
                             }
+                            if (!done && s->http_has_content_length && s->http_content_length == 0) {
+                                done = 1;
+                                s->edge_eof_pending = 1;
+                            }
+                            if (done) http_response_complete(ctx, s);
                         }
                         s->origin_headers_done = 1;
                         s->origin_in_len = 0;
                     }
+                } else if (s->kind == STREAM_HTTP && !s->http_is_ws && s->resp_chunked) {
+                    int done = 0;
+                    if (chunked_emit(ctx, s, buf, (size_t)n, &done) != 0) {
+                        fail_stream(ctx, s);
+                        continue;
+                    }
+                    if (done) http_response_complete(ctx, s);
                 } else if (s->kind == STREAM_HTTP && !s->http_is_ws &&
                            s->http_has_content_length) {
-                    size_t remaining = s->http_content_length - s->http_body_sent;
-                    size_t send_len = (size_t)n < remaining ? (size_t)n : remaining;
-                    s->http_body_sent += send_len;
-                    int done = s->http_body_sent >= s->http_content_length;
-                    if (submit_status_response_data(ctx, s, s->http_status ? s->http_status : 200, buf,
-                                                    send_len, done) != 0) {
+                    int done = 0;
+                    if (http_body_emit(ctx, s, buf, (size_t)n, &done) != 0) {
                         LOG_DEBUG("stream %d http edge queue full\n", s->id);
                         fail_stream(ctx, s);
                         continue;
                     }
-                    if (done) {
-                        close(s->origin_fd);
-                        s->origin_fd = -1;
-                    }
+                    if (done) http_response_complete(ctx, s);
                 } else if (queue_append(&s->to_edge, buf, (size_t)n, 0) != 0) {
                     LOG_DEBUG("stream %d edge queue append failed: incoming=%zd\n", s->id, n);
                     fail_stream(ctx, s);
@@ -1671,7 +1953,7 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
                     LOG_DEBUG("stream %d origin EOF\n", s->id);
                 }
                 if (!s->eof_sent) s->edge_eof_pending = 1;
-                close(s->origin_fd);
+                origin_conn_close(&s->origin);
                 s->origin_fd = -1;
             }
         }
@@ -1681,19 +1963,50 @@ static void pump_origins(h2_ctx_t *ctx, struct pollfd *pfds, stream_t **poll_str
 static int pump_dials(h2_ctx_t *ctx) {
     for (stream_t *s = ctx->streams; s; s = s->next) {
         if (s->dial) {
-            int n = net_dial_step(s->dial, &s->origin_fd);
+            int fd = -1;
+            int n = net_dial_step(s->dial, &fd);
             if (n == 0) continue;
             net_dial_destroy(s->dial); s->dial = NULL;
             if (n < 0) {
                 LOG_DEBUG("conn=%u stream=%d origin dial failed", ctx->conn_index, s->id);
-                if (s->kind == STREAM_HTTP && !s->response_started) {
+                if ((s->kind == STREAM_HTTP || s->kind == STREAM_TCP) && !s->response_started) {
                     queue_clear(&s->to_origin);
                     maybe_consume_stream(ctx, s, 1);
                     send_response(ctx, s, 502, NULL, 0, 1);
                 } else fail_stream(ctx, s);
+                continue;
+            }
+            if (s->rule_set) {
+                if (stream_adopt_origin(ctx, s, fd) != 0) {
+                    if (s->kind == STREAM_HTTP && !s->response_started) {
+                        queue_clear(&s->to_origin);
+                        maybe_consume_stream(ctx, s, 1);
+                        send_response(ctx, s, 502, NULL, 0, 1);
+                    } else fail_stream(ctx, s);
+                    continue;
+                }
+            } else {
+                /* websockify/VLESS: plain TCP origins */
+                s->origin_fd = fd;
+                s->origin.fd = fd;
+                net_tcp_keepalive(fd);
+            }
+        }
+        if (s->origin.ssl && s->origin.tls_handshaking) {
+            int n = origin_tls_step(&s->origin);
+            if (n < 0) {
+                if (s->kind == STREAM_HTTP && !s->response_started) {
+                    origin_conn_close(&s->origin);
+                    s->origin_fd = -1;
+                    queue_clear(&s->to_origin);
+                    maybe_consume_stream(ctx, s, 1);
+                    send_response(ctx, s, 502, NULL, 0, 1);
+                } else fail_stream(ctx, s);
+                continue;
             }
         }
         if (s->client_eof && !s->origin_write_closed && s->origin_fd >= 0 && !s->to_origin.head &&
+            !s->origin.tls_handshaking &&
             !(s->kind == STREAM_VLESS && vless_is_udp(&s->vless))) {
             shutdown(s->origin_fd, SHUT_WR);
             s->origin_write_closed = 1;
@@ -1763,13 +2076,13 @@ static int run_edge_h2_once(tunnel_runtime_t *runtime, unsigned index, unsigned 
 
     h2_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
-    route_t routes[MAX_ROUTES];
     ctx.ssl = ssl;
     ctx.runtime = runtime;
     ctx.conn_index = index;
     ctx.attempt = attempt;
-    ctx.routes = routes;
-    ctx.route_capacity = MAX_ROUTES;
+    pthread_mutex_lock(&runtime->routes_lock);
+    ctx.config = runtime->config;
+    pthread_mutex_unlock(&runtime->routes_lock);
     ctx.token = runtime->token;
     memcpy(ctx.client_id, runtime->client_id, 16);
     ctx.websockify_path = runtime->options.websockify_path;
@@ -1783,7 +2096,18 @@ static int run_edge_h2_once(tunnel_runtime_t *runtime, unsigned index, unsigned 
     if (send_pending(&ctx) != 0) goto cleanup;
 
     unsigned generation = atomic_load(&runtime->network_generation);
-    while (!ctx.stopping && !g_shutdown_requested && !atomic_load(&runtime->fatal_error)) {
+    while (!ctx.stopping && atomic_load(&runtime->fatal_error) != 1) {
+        if (g_shutdown_requested && !ctx.drain_deadline) {
+            int grace = runtime->options.grace_period_ms > 0 ? runtime->options.grace_period_ms : 30000;
+            ctx.drain_deadline = monotonic_ms() + grace;
+            LOG_INFO("conn=%u draining in-flight requests (grace %d ms)", index, grace);
+        }
+        if (ctx.drain_deadline &&
+            (monotonic_ms() >= ctx.drain_deadline || !has_active_business_streams(&ctx))) {
+            if (monotonic_ms() >= ctx.drain_deadline && has_active_business_streams(&ctx))
+                LOG_INFO("conn=%u grace period expired; closing with requests outstanding", index);
+            break;
+        }
         unsigned next_generation = atomic_load(&runtime->network_generation);
         if (generation != next_generation) {
             generation = next_generation;
@@ -1805,7 +2129,7 @@ static int run_edge_h2_once(tunnel_runtime_t *runtime, unsigned index, unsigned 
             int fd = s->origin_fd >= 0 ? s->origin_fd : net_dial_fd(s->dial);
             if (fd < 0) continue;
             pfds[i] = (struct pollfd){.fd = fd,
-                .events = s->dial ? POLLOUT :
+                .events = (s->dial || s->origin.tls_handshaking) ? POLLIN | POLLOUT :
                     ((origin_read_capacity(&ctx, s, global_room) ? POLLIN : 0) |
                      (s->to_origin.head ? POLLOUT : 0))};
             /* poll reports HUP even with events=0. Suppress these descriptors
@@ -1889,7 +2213,16 @@ static void *connection_worker(void *arg) {
     unsigned attempt = 0, backoff = 1;
     unsigned generation = atomic_load(&runtime->network_generation);
     size_t address_index = worker->index % runtime->edge_count;
-    while (!g_shutdown_requested && !atomic_load(&runtime->fatal_error)) {
+    int quic_phase = !runtime->options.protocol ||
+                     !strcmp(runtime->options.protocol, "auto") ||
+                     !strcmp(runtime->options.protocol, "quic");
+    while (!g_shutdown_requested && atomic_load(&runtime->fatal_error) != 1) {
+        if (quic_phase && atomic_load(&runtime->quic_active) > 0) {
+            /* QUIC workers still running (auto mode before fallback). */
+            poll(NULL, 0, 100);
+            continue;
+        }
+        quic_phase = 0;
         /* An IPv6 failure must not rotate onto an address already occupied by
          * another HA connection. The edge rejects those with EDUPCONN. */
         pthread_mutex_lock(&runtime->routes_lock);
@@ -1905,7 +2238,7 @@ static void *connection_worker(void *arg) {
         pthread_mutex_lock(&runtime->routes_lock);
         runtime->edge_in_use[address_index]--;
         pthread_mutex_unlock(&runtime->routes_lock);
-        if (g_shutdown_requested || atomic_load(&runtime->fatal_error)) break;
+        if (g_shutdown_requested || atomic_load(&runtime->fatal_error) == 1) break;
         if (registered) { backoff = 1; attempt = 0; }
         else attempt++;
         /* Positive jitter keeps a hard upper bound while avoiding retry bursts. */
@@ -1913,7 +2246,8 @@ static void *connection_worker(void *arg) {
         int delay = (int)backoff * 800 + random[0] * (int)backoff * 200 / 255;
         LOG_INFO("conn=%u reconnecting in %d ms", worker->index, delay);
         int64_t deadline = monotonic_ms() + delay;
-        while (!g_shutdown_requested && !atomic_load(&runtime->fatal_error) && monotonic_ms() < deadline) {
+        while (!g_shutdown_requested && atomic_load(&runtime->fatal_error) != 1 &&
+               monotonic_ms() < deadline) {
             unsigned current = atomic_load(&runtime->network_generation);
             if (current != generation) { generation = current; break; }
             poll(NULL, 0, 100);
@@ -1927,7 +2261,55 @@ static void *connection_worker(void *arg) {
     return NULL;
 }
 
-int run_edge_h2(const tunnel_token_t *token, const tunnel_options_t *options) {
+/* Edge trust mirrors cloudflared's CreateTunnelConfig: --cacert replaces the
+ * pool entirely; otherwise system roots plus the embedded Cloudflare CAs.
+ * Verification (chain + hostname) is enforced by SSL_VERIFY_PEER and
+ * SSL_set1_host; the handshake fails closed. */
+static SSL_CTX *edge_tls_context(const char *cacert) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return NULL;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (cacert && *cacert) {
+        if (X509_STORE_load_locations(store, cacert, NULL) != 1) {
+            LOG_ERROR("failed to load --cacert %s", cacert);
+            SSL_CTX_free(ctx);
+            return NULL;
+        }
+    } else {
+        if (SSL_CTX_set_default_verify_paths(ctx) != 1)
+            LOG_INFO("system CA store unavailable; trusting embedded Cloudflare CAs only");
+        BIO *bio = BIO_new_mem_buf(CLOUDFLARE_CA_PEM, -1);
+        int added = 0;
+        if (bio) {
+            X509 *cert;
+            while ((cert = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+                if (X509_STORE_add_cert(store, cert) == 1) added++;
+                X509_free(cert);
+            }
+            BIO_free(bio);
+        }
+        if (added == 0) {
+            LOG_ERROR("failed to load embedded Cloudflare CAs");
+            SSL_CTX_free(ctx);
+            return NULL;
+        }
+    }
+    return ctx;
+}
+
+static void *quic_launcher(void *arg) {
+    tunnel_runtime_t *rt = arg;
+    run_edge_quic(&rt->token, &rt->options, &rt->config, &rt->routes_lock, rt->origins,
+                  &rt->selector, &rt->selector_lock, rt->edges, rt->edge_in_use,
+                  rt->edge_count, rt->client_id, &rt->network_generation, &rt->fatal_error,
+                  &g_shutdown_requested, &rt->quic_active);
+    return NULL;
+}
+
+int run_edge_h2(const tunnel_token_t *token, const tunnel_options_t *options,
+                const ingress_config_t *initial_config) {
     g_shutdown_requested = 0;
     struct sigaction action;
     memset(&action, 0, sizeof(action));
@@ -1937,15 +2319,24 @@ int run_edge_h2(const tunnel_token_t *token, const tunnel_options_t *options) {
     sigaction(SIGTERM, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
     if (ares_library_init(ARES_LIB_INIT_ALL) != ARES_SUCCESS) return 1;
-    SSL_library_init();
-    SSL_load_error_strings();
     tunnel_runtime_t runtime;
     memset(&runtime, 0, sizeof(runtime));
     runtime.token = *token;
     runtime.options = *options;
+    runtime.config.version = -1;
+    origin_request_defaults(&runtime.config.defaults);
+    if (initial_config) {
+        runtime.config = *initial_config;
+        runtime.config.version = -1; /* a remote v0 push must still win */
+    } else {
+        ingress_default_503(&runtime.config);
+    }
     atomic_init(&runtime.network_generation, 0);
     atomic_init(&runtime.fatal_error, 0);
+    atomic_init(&runtime.quic_active, 0);
     pthread_mutex_init(&runtime.routes_lock, NULL);
+    pthread_mutex_init(&runtime.selector_lock, NULL);
+    transport_selector_init(&runtime.selector, options->protocol);
     uuid_v4(runtime.client_id);
     int result = 1;
     int fair_ready = fair_group_init(&runtime.fair, options->ha_connections) == 0;
@@ -1954,12 +2345,38 @@ int run_edge_h2(const tunnel_token_t *token, const tunnel_options_t *options) {
         LOG_ERROR("initial edge DNS discovery failed; exiting for the service manager to retry");
         goto done;
     }
-    runtime.tls_context = SSL_CTX_new(TLS_client_method());
+    runtime.tls_context = edge_tls_context(options->cacert);
     if (!runtime.tls_context) goto done;
-    /* Retain the existing mini-client certificate policy. */
-    SSL_CTX_set_verify(runtime.tls_context, SSL_VERIFY_NONE, NULL);
+    runtime.origins = origin_runtime_new();
+    if (!runtime.origins) goto done;
     int watch = network_watch_open();
     if (watch < 0) LOG_INFO("network notifications unavailable; using timed reconnects");
+
+    int quic_mode = !options->protocol || !strcmp(options->protocol, "auto") ||
+                    !strcmp(options->protocol, "quic");
+    pthread_t quic_thread;
+    int quic_thread_started = 0;
+    if (quic_mode) {
+        if (pthread_create(&quic_thread, NULL, quic_launcher, &runtime) == 0)
+            quic_thread_started = 1;
+        else
+            LOG_ERROR("failed to start quic transport; using http2");
+        if (options->protocol && !strcmp(options->protocol, "quic")) {
+            /* fixed quic: no h2 workers; main loop just watches netlink */
+            while (!g_shutdown_requested && atomic_load(&runtime.fatal_error) != 1 &&
+                   atomic_load(&runtime.quic_active) > 0) {
+                struct pollfd pfd = {.fd = watch, .events = POLLIN};
+                int n = poll(&pfd, 1, 100);
+                if (n > 0 && watch >= 0 && network_watch_changed(watch))
+                    atomic_fetch_add(&runtime.network_generation, 1);
+            }
+            if (quic_thread_started) pthread_join(quic_thread, NULL);
+            if (watch >= 0) close(watch);
+            result = atomic_load(&runtime.fatal_error) == 1 ? 1 : 0;
+            goto done;
+        }
+    }
+
     pthread_t threads[16];
     worker_arg_t workers[16];
     unsigned started = 0;
@@ -1974,21 +2391,30 @@ int run_edge_h2(const tunnel_token_t *token, const tunnel_options_t *options) {
         }
     }
     pthread_attr_destroy(&attr);
-    while (!g_shutdown_requested && !atomic_load(&runtime.fatal_error)) {
+    while (!g_shutdown_requested && atomic_load(&runtime.fatal_error) != 1) {
         struct pollfd pfd = {.fd = watch, .events = POLLIN};
         int n = poll(&pfd, 1, 100);
-        if (n > 0 && network_watch_changed(watch)) {
+        if (n > 0 && watch >= 0 && network_watch_changed(watch)) {
             LOG_INFO("network address/link/route changed; waking connection retries");
             atomic_fetch_add(&runtime.network_generation, 1);
         }
+        if (atomic_load(&runtime.fatal_error) == 2) {
+            /* quic workers handed over after auto fallback: reset and let the
+             * h2 workers take over. */
+            atomic_store(&runtime.fatal_error, 0);
+        }
     }
     for (unsigned i = 0; i < started; i++) pthread_join(threads[i], NULL);
+    if (quic_thread_started) pthread_join(quic_thread, NULL);
     if (watch >= 0) close(watch);
-    result = atomic_load(&runtime.fatal_error) ? 1 : 0;
+    result = atomic_load(&runtime.fatal_error) == 1 ? 1 : 0;
 done:
     if (fair_ready) fair_group_destroy(&runtime.fair);
     if (runtime.tls_context) SSL_CTX_free(runtime.tls_context);
+    origin_runtime_free(runtime.origins);
+    ingress_clear(&runtime.config);
     pthread_mutex_destroy(&runtime.routes_lock);
+    pthread_mutex_destroy(&runtime.selector_lock);
     ares_library_cleanup();
     return result;
 }

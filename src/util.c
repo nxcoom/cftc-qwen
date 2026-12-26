@@ -1,4 +1,5 @@
 #include "util.h"
+#include "config.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -13,33 +14,6 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-static int b64_decode(const char *in, uint8_t *out, size_t out_cap, size_t *out_len) {
-    size_t len = strlen(in);
-    size_t padded = len + ((4 - len % 4) % 4);
-    char *tmp = calloc(1, padded + 1);
-    if (!tmp) return -1;
-    memcpy(tmp, in, len);
-    for (size_t i = len; i < padded; i++) tmp[i] = '=';
-    uint8_t *decoded = malloc(padded / 4 * 3 + 1);
-    if (!decoded) { free(tmp); return -1; }
-    int n = EVP_DecodeBlock(decoded, (const unsigned char *)tmp, (int)padded);
-    if (n < 0 || (size_t)n > out_cap) {
-        free(tmp);
-        free(decoded);
-        return -1;
-    }
-    while (padded && tmp[padded - 1] == '=') {
-        n--;
-        padded--;
-    }
-    if (n < 0) { free(decoded); free(tmp); return -1; }
-    *out_len = (size_t)n;
-    memcpy(out, decoded, (size_t)n);
-    free(decoded);
-    free(tmp);
-    return 0;
-}
 
 int buffer_append(uint8_t **buffer, size_t *len, size_t *capacity, size_t limit,
                   const uint8_t *data, size_t count) {
@@ -58,90 +32,8 @@ int buffer_append(uint8_t **buffer, size_t *len, size_t *capacity, size_t limit,
     return 0;
 }
 
-static int json_string(const char *json, const char *key, char *out, size_t out_cap) {
-    char pat[32];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return -1;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return -1;
-    p++;
-    while (isspace((unsigned char)*p)) p++;
-    if (*p != '"') return -1;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < out_cap) {
-        if (*p == '\\' && p[1]) p++;
-        out[n++] = *p++;
-    }
-    out[n] = 0;
-    return *p == '"' ? 0 : -1;
-}
-
-static int uuid_parse(const char *s, uint8_t out[16]) {
-    char hex[33];
-    size_t n = 0;
-    for (const char *p = s; *p; p++) {
-        if (*p == '-') continue;
-        if (!isxdigit((unsigned char)*p) || n >= 32) return -1;
-        hex[n++] = *p;
-    }
-    if (n != 32) return -1;
-    hex[32] = 0;
-    for (int i = 0; i < 16; i++) {
-        unsigned int v;
-        if (sscanf(hex + i * 2, "%2x", &v) != 1) return -1;
-        out[i] = (uint8_t)v;
-    }
-    return 0;
-}
-
 int parse_token(const char *token, tunnel_token_t *out) {
-    uint8_t decoded[2048];
-    size_t decoded_len = 0;
-    memset(out, 0, sizeof(*out));
-    if (b64_decode(token, decoded, sizeof(decoded) - 1, &decoded_len) != 0) return -1;
-    decoded[decoded_len] = 0;
-    char tid[80], secret_b64[256];
-    if (json_string((char *)decoded, "a", out->account_tag, sizeof(out->account_tag)) != 0)
-        return -1;
-    if (json_string((char *)decoded, "t", tid, sizeof(tid)) != 0) return -1;
-    if (json_string((char *)decoded, "s", secret_b64, sizeof(secret_b64)) != 0) return -1;
-    if (uuid_parse(tid, out->tunnel_id) != 0) return -1;
-    if (b64_decode(secret_b64, out->tunnel_secret, sizeof(out->tunnel_secret),
-                   &out->tunnel_secret_len) != 0)
-        return -1;
-    return 0;
-}
-
-int parse_route_arg(route_method_t method, const char *arg, route_t *out) {
-    memset(out, 0, sizeof(*out));
-    out->method = method;
-    const char *p1 = strchr(arg, ':');
-    const char *p2 = p1 ? strrchr(p1 + 1, ':') : NULL;
-    if (!p1 || !p2 || p2 <= p1 + 1) return -1;
-    size_t dlen = (size_t)(p1 - arg);
-    size_t hlen = (size_t)(p2 - p1 - 1);
-    if (dlen >= sizeof(out->domain) || hlen >= sizeof(out->host) ||
-        strlen(p2 + 1) >= sizeof(out->port))
-        return -1;
-    memcpy(out->domain, arg, dlen);
-    memcpy(out->host, p1 + 1, hlen);
-    strcpy(out->port, p2 + 1);
-    return 0;
-}
-
-const route_t *find_route(const route_t *routes, size_t route_count, const char *domain,
-                          route_method_t preferred) {
-    if (!domain || !*domain) return NULL;
-    char host[256];
-    snprintf(host, sizeof(host), "%s", domain);
-    char *colon = strchr(host, ':');
-    if (colon) *colon = 0;
-    for (size_t i = 0; i < route_count; i++) {
-        if (routes[i].method == preferred && strcasecmp(routes[i].domain, host) == 0) return &routes[i];
-    }
-    return NULL;
+    return credentials_parse_token(token, out);
 }
 
 int set_nonblock(int fd, bool nonblock) {

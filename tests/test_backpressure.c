@@ -14,6 +14,7 @@ static int test_headers(nghttp2_session *session, const nghttp2_frame *frame, vo
     assert(s);
     s->kind = STREAM_HTTP;
     s->origin_fd = dup(peer_fd);
+    s->origin.fd = s->origin_fd;
     assert(s->origin_fd >= 0);
     if (s->id == 1) {
         uint8_t *data = calloc(1, STREAM_QUEUE_LOW);

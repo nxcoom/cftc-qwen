@@ -158,15 +158,16 @@ class Edge:
 
 
 class Process:
-    def __init__(self, binary, directory, name, edge, ha=1):
+    def __init__(self, binary, directory, name, edge, ha=1, extra_args=()):
         self.log = Path(directory) / f'{name}.log'
         env = os.environ.copy()
         env['TUNNEL_TOKEN'] = base64.b64encode(json.dumps({'a': 'test', 't': '00000000-0000-0000-0000-000000000000',
-                's': base64.b64encode(b'test-secret').decode()}).encode()).decode()
+                's': base64.b64encode(b'test-secret-0123456789abcdef0123').decode()}).encode()).decode()
         env['ASAN_OPTIONS'] = 'detect_leaks=1:abort_on_error=1'
         self.file = self.log.open('w')
         self.child = subprocess.Popen([binary, 'tunnel', '--protocol', 'http2', 'run', '--edge', edge,
-                '--ha-connections', str(ha), '--vless', 'vless', '--websockify', 'tcp', '--loglevel', 'debug'],
+                '--ha-connections', str(ha), '--vless', 'vless', '--websockify', 'tcp', '--loglevel', 'debug',
+                *extra_args],
                 env=env, stdout=self.file, stderr=self.file)
 
     def text(self):
@@ -202,11 +203,12 @@ class Process:
 
 async def suite(binary, directory, context):
     results = {}
+    cacert = ['--cacert', str(Path(directory) / 'cert.pem')]
     origin_server = await asyncio.start_server(origin, '127.0.0.1', 0)
     origin_port = origin_server.sockets[0].getsockname()[1]
     edge = await Edge(context, origin_port).start()
     edge.duplicates = 1
-    proc = Process(binary, directory, 'ha', f'127.0.0.1:{edge.port}', ha=4)
+    proc = Process(binary, directory, 'ha', f'127.0.0.1:{edge.port}', ha=4, extra_args=cacert)
     try:
         await proc.until(lambda s: all(f'conn={i} registered' in s for i in range(4)))
         assert 'registration error: EDUPCONN' in proc.text()
@@ -278,7 +280,7 @@ async def suite(binary, directory, context):
             writer.close()
     server = await asyncio.start_server(stall, '127.0.0.1', 0)
     port = server.sockets[0].getsockname()[1]
-    proc = Process(binary, directory, 'tls-timeout', f'127.0.0.1:{port}')
+    proc = Process(binary, directory, 'tls-timeout', f'127.0.0.1:{port}', extra_args=cacert)
     try:
         started = time.monotonic()
         await proc.until(lambda s: 'TLS handshake deadline' in s, timeout=18)
@@ -298,12 +300,12 @@ async def suite(binary, directory, context):
     listener.listen(0)
     port = listener.getsockname()[1]
     blocker = socket.create_connection(('127.0.0.1', port))
-    proc = Process(binary, directory, 'tcp-timeout', f'127.0.0.1:{port}')
+    proc = Process(binary, directory, 'tcp-timeout', f'127.0.0.1:{port}', extra_args=cacert)
     try:
         started = time.monotonic()
         # Unrelated host route/link events can cancel an attempt early. Allow
         # a fresh attempt to run its complete 15-second deadline.
-        await proc.until(lambda s: 'TCP dial failed: Connection timed out' in s, timeout=45)
+        await proc.until(lambda s: 'TCP dial failed: Connection timed out' in s or 'TCP dial failed: Operation timed out' in s, timeout=45)
         results['tcp_deadline_s'] = round(time.monotonic() - started, 3)
     finally:
         await proc.stop()
@@ -315,7 +317,7 @@ async def suite(binary, directory, context):
     probe.bind(('127.0.0.1', 0))
     port = probe.getsockname()[1]
     probe.close()
-    proc = Process(binary, directory, 'startup', f'127.0.0.1:{port}')
+    proc = Process(binary, directory, 'startup', f'127.0.0.1:{port}', extra_args=cacert)
     try:
         await proc.until(lambda s: s.count('reconnecting') >= 3)
         edge = await Edge(context, origin_port).start(port)
@@ -326,7 +328,7 @@ async def suite(binary, directory, context):
     finally:
         await proc.stop()
 
-    proc = Process(binary, directory, 'dns', 'does-not-exist.invalid:7844')
+    proc = Process(binary, directory, 'dns', 'does-not-exist.invalid:7844', extra_args=cacert)
     for _ in range(400):
         if proc.child.poll() is not None:
             break
@@ -342,7 +344,9 @@ async def main(args):
     with tempfile.TemporaryDirectory(prefix='cfd-runtime-') as directory:
         cert, key = Path(directory) / 'cert.pem', Path(directory) / 'key.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                        '-subj', '/CN=localhost', '-keyout', str(key), '-out', str(cert)],
+                        '-subj', '/CN=h2.cftunnel.com',
+                        '-addext', 'subjectAltName=DNS:h2.cftunnel.com,DNS:quic.cftunnel.com,DNS:localhost,IP:127.0.0.1',
+                        '-keyout', str(key), '-out', str(cert)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)

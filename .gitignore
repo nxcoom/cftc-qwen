@@ -19,3 +19,8 @@ core.*
 *.tmp
 __pycache__/
 *.pyc
+
+# built binaries / cross-build output
+cloudflared-mini-linux-*
+cloudflared-mini-test-next
+dist/

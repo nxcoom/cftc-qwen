@@ -187,8 +187,7 @@ int control_stream_decode_response(const uint8_t *data, size_t len, registration
     if (capnp_read_uint16(&reader, root_off, 0) != 3) return -1;
     size_t ret_off;
     uint16_t ret_dw, ret_pc;
-    if (capnp_read_struct_ptr(&reader, root_off + root_dw * 8, &ret_off, &ret_dw, &ret_pc) != 0)
-        return -1;
+    if (capnp_read_struct_ptr(&reader, root_off + root_dw * 8, &ret_off, &ret_dw, &ret_pc) != 0) return -1;
     uint32_t answer_id = ret_dw ? r32(reader.seg + ret_off) : 0;
     result->answer_id = answer_id;
     if (answer_id == 0) {
@@ -213,8 +212,7 @@ int control_stream_decode_response(const uint8_t *data, size_t len, registration
     size_t payload_off, results_off, cr_off;
     uint16_t dw, pc;
     if (capnp_read_struct_ptr(&reader, ret_ptrs, &payload_off, &dw, &pc) != 0) return -1;
-    if (capnp_read_struct_ptr(&reader, payload_off + dw * 8, &results_off, &dw, &pc) != 0)
-        return -1;
+    if (capnp_read_struct_ptr(&reader, payload_off + dw * 8, &results_off, &dw, &pc) != 0) return -1;
     if (capnp_read_struct_ptr(&reader, results_off + dw * 8, &cr_off, &dw, &pc) != 0) return -1;
     uint16_t cr_which = capnp_read_uint16(&reader, cr_off, 0);
     size_t cr_ptrs = cr_off + dw * 8;

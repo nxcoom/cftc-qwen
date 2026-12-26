@@ -5,9 +5,6 @@
 #include <sys/types.h>
 
 int parse_token(const char *token, tunnel_token_t *out);
-int parse_route_arg(route_method_t method, const char *arg, route_t *out);
-const route_t *find_route(const route_t *routes, size_t route_count, const char *domain,
-                          route_method_t preferred);
 int set_nonblock(int fd, bool nonblock);
 void uuid_v4(uint8_t out[16]);
 int buffer_append(uint8_t **buffer, size_t *len, size_t *capacity, size_t limit,

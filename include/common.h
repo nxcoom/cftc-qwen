@@ -12,20 +12,55 @@
 #define HEADER_UPGRADE "cf-cloudflared-proxy-connection-upgrade"
 #define HEADER_TCP_SRC "cf-cloudflared-proxy-src"
 
-#define MAX_ROUTES 32
+#define MAX_ROUTES 128
 #define MAX_HEADERS 128
 #define BUF_SIZE 16384
 
 typedef enum {
-    ROUTE_HTTP = 1,
-} route_method_t;
+    SERVICE_HTTP = 1,   /* http:// ws:// */
+    SERVICE_HTTPS,      /* https:// wss:// */
+    SERVICE_UNIX,       /* unix:/path */
+    SERVICE_UNIX_TLS,   /* unix+tls:/path */
+    SERVICE_TCP,        /* tcp://host:port (raw for WARP, framed for WS eyeballs) */
+    SERVICE_TCP_WS,     /* ssh:// rdp:// smb:// (always TCP over WebSocket) */
+    SERVICE_STATUS,     /* http_status:NNN */
+    SERVICE_HELLO,      /* hello_world */
+} service_type_t;
+
+/* Per-rule origin configuration, merged over file/global defaults. Durations
+ * are milliseconds; -1 means "inherit". Defaults follow cloudflared:
+ * connect 30s, TLS 10s, keepalive 30s (0 disables), pool 100 x 90s. */
+typedef struct {
+    int connect_timeout_ms;
+    int tls_timeout_ms;
+    int tcp_keepalive_ms;
+    int keepalive_timeout_ms;
+    int keepalive_connections;
+    int no_tls_verify;
+    int match_sni_to_host;
+    int disable_chunked_encoding;
+    char http_host_header[256];
+    char origin_server_name[256];
+    char ca_pool[512];
+} origin_request_t;
 
 typedef struct {
-    route_method_t method;
-    char domain[256];
-    char host[256];
+    service_type_t service;
+    char domain[256];       /* hostname pattern; "" or "*" = catch-all */
+    char host[256];         /* origin host, or unix socket path */
     char port[16];
+    int status_code;        /* SERVICE_STATUS */
+    char path_pattern[256]; /* unanchored regex source, "" = any path */
+    void *path_regex;       /* compiled regex_t*, owned by the config */
+    origin_request_t origin;
 } route_t;
+
+typedef struct {
+    route_t rules[MAX_ROUTES];
+    size_t count;
+    origin_request_t defaults;
+    int version;            /* remote config version; -1 = none applied */
+} ingress_config_t;
 
 typedef struct {
     char account_tag[128];

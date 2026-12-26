@@ -74,16 +74,25 @@ class LimitedEdge(Edge):
 
 
 class RemoteProcess:
-    def __init__(self, remote, binary, directory, edge):
+    def __init__(self, remote, binary, directory, edge, extra_args=()):
         import base64
         import shlex
         token = base64.b64encode(json.dumps({'a': 'test', 't': '00000000-0000-0000-0000-000000000000',
-                    's': base64.b64encode(b'test-secret').decode()}).encode()).decode()
+                    's': base64.b64encode(b'test-secret-0123456789abcdef0123').decode()}).encode()).decode()
         self.log = Path(directory) / 'fairness-remote.log'
         self.file = self.log.open('w')
+        # Ship the fixture CA to the remote host so verification stays on.
+        remote_args = []
+        args = list(extra_args)
+        for i, a in enumerate(args):
+            if a == '--cacert':
+                subprocess.run(['scp', '-o', 'BatchMode=yes', args[i + 1],
+                                f'{remote}:/tmp/cfd-fairness-ca.pem'], check=True,
+                               stdout=subprocess.DEVNULL)
+                remote_args += ['--cacert', '/tmp/cfd-fairness-ca.pem']
         command = 'export TUNNEL_TOKEN=' + shlex.quote(token) + '; exec ' + shlex.join([binary, 'tunnel',
                 '--protocol', 'http2', 'run', '--edge', edge, '--ha-connections', '1',
-                '--vless', 'vless', '--websockify', 'tcp', '--loglevel', 'debug'])
+                '--vless', 'vless', '--websockify', 'tcp', '--loglevel', 'debug', *remote_args])
         self.child = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', remote,
                 'echo $$ >/tmp/cfd-fairness.pid; ' + command],
                 stdout=self.file, stderr=self.file)
@@ -146,8 +155,10 @@ async def suite(args, directory, context):
         listener.setblocking(False)
         proxy = await asyncio.start_server(proxy_peer, sock=listener, limit=4096)
         endpoint = f'{host}:{proxy.sockets[0].getsockname()[1]}'
-    proc = RemoteProcess(args.remote, args.binary, directory, endpoint) if args.remote else \
-        Process(str(Path(args.binary).resolve()), directory, 'fairness', endpoint)
+    proc = RemoteProcess(args.remote, args.binary, directory, endpoint,
+                         extra_args=['--cacert', str(Path(directory) / 'cert.pem')]) if args.remote else \
+        Process(str(Path(args.binary).resolve()), directory, 'fairness', endpoint,
+                extra_args=['--cacert', str(Path(directory) / 'cert.pem')])
     clock = None
     try:
         await proc.until(lambda s: 'conn=0 registered' in s)
@@ -245,7 +256,9 @@ async def main(args):
     with tempfile.TemporaryDirectory(prefix='cfd-fairness-') as directory:
         cert, key = Path(directory) / 'cert.pem', Path(directory) / 'key.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                        '-subj', '/CN=localhost', '-keyout', str(key), '-out', str(cert)],
+                        '-subj', '/CN=h2.cftunnel.com',
+                        '-addext', 'subjectAltName=DNS:h2.cftunnel.com,DNS:quic.cftunnel.com,DNS:localhost,IP:127.0.0.1',
+                        '-keyout', str(key), '-out', str(cert)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)

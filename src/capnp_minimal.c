@@ -157,6 +157,65 @@ uint16_t capnp_read_uint16(const capnp_reader_t *r, size_t struct_data_offset, s
     return r16(r->seg + off);
 }
 
+uint32_t capnp_read_uint32(const capnp_reader_t *r, size_t struct_data_offset, size_t byte_offset) {
+    size_t off = struct_data_offset + byte_offset;
+    if (off + 4 > r->seg_len) return 0;
+    return r32(r->seg + off);
+}
+
+int32_t capnp_read_int32(const capnp_reader_t *r, size_t struct_data_offset, size_t byte_offset) {
+    return (int32_t)capnp_read_uint32(r, struct_data_offset, byte_offset);
+}
+
+void capnp_write_uint16(uint8_t *buf, size_t offset, uint16_t v) {
+    buf[offset] = (uint8_t)v;
+    buf[offset + 1] = (uint8_t)(v >> 8);
+}
+
+void capnp_write_uint32(uint8_t *buf, size_t offset, uint32_t v) { w32(buf + offset, v); }
+
+void capnp_write_int32(uint8_t *buf, size_t offset, int32_t v) { w32(buf + offset, (uint32_t)v); }
+
+void capnp_write_uint64(uint8_t *buf, size_t offset, uint64_t v) {
+    for (int i = 0; i < 8; i++) buf[offset + i] = (uint8_t)(v >> (i * 8));
+}
+
+int capnp_read_struct_list(const capnp_reader_t *r, size_t ptr_offset, size_t *list_offset,
+                           uint32_t *count, uint16_t *data_words, uint16_t *ptr_count) {
+    if (ptr_offset + 8 > r->seg_len) return -1;
+    uint32_t lo = r32(r->seg + ptr_offset);
+    uint32_t hi = r32(r->seg + ptr_offset + 4);
+    if (lo == 0 && hi == 0) {
+        *count = 0;
+        *list_offset = 0;
+        *data_words = 0;
+        *ptr_count = 0;
+        return 0;
+    }
+    if ((lo & 3) != 1 || (hi & 7) != 7) return -1;
+    int32_t off_words = (int32_t)lo >> 2;
+    uint32_t n = hi >> 3;
+    int64_t off = (int64_t)ptr_offset + 8 + (int64_t)off_words * 8;
+    if (off < 0 || (size_t)off + 8 > r->seg_len) return -1;
+    /* tag word: a struct pointer with offset 0 describing the element size */
+    uint32_t tag_lo = r32(r->seg + (size_t)off);
+    uint32_t tag_hi = r32(r->seg + (size_t)off + 4);
+    if ((tag_lo & 3) != 0) return -1;
+    *data_words = (uint16_t)(tag_hi & 0xffff);
+    *ptr_count = (uint16_t)(tag_hi >> 16);
+    size_t elem_words = (size_t)*data_words + *ptr_count;
+    size_t body = (size_t)off + 8;
+    if (n > (r->seg_len - body) / 8 / (elem_words ? elem_words : 1)) return -1;
+    *list_offset = body;
+    *count = n;
+    return 0;
+}
+
+size_t capnp_struct_list_elem(size_t list_offset, uint32_t i, uint16_t data_words,
+                              uint16_t ptr_count) {
+    return list_offset + (size_t)i * ((size_t)data_words + ptr_count) * 8;
+}
+
 bool capnp_read_bool(const capnp_reader_t *r, size_t struct_data_offset, size_t byte_offset, int bit) {
     size_t off = struct_data_offset + byte_offset;
     if (off + 1 > r->seg_len) return false;
