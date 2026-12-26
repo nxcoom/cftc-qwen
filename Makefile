@@ -186,7 +186,7 @@ $(TOOLCHAIN_DIR)/cc: $(ZIG_BIN)
 	printf '#!/bin/sh\nexec "%s" cc -target $(ZIG_TARGET) "$$@"\n' '$(ZIG_BIN)' > $@
 	printf '#!/bin/sh\nexec "%s" ar "$$@"\n' '$(ZIG_BIN)' > $(TOOLCHAIN_DIR)/ar
 	printf '#!/bin/sh\nexec "%s" ranlib "$$@"\n' '$(ZIG_BIN)' > $(TOOLCHAIN_DIR)/ranlib
-	printf '#!/bin/sh\nfor f in "$$@"; do "%s" objcopy --strip-all "$$f"; done\n' '$(ZIG_BIN)' > $(TOOLCHAIN_DIR)/strip
+	printf '#!/bin/sh\nfor f in "$$@"; do "%s" objcopy --strip-all "$$f" "$$f.tmp" && mv -f "$$f.tmp" "$$f" || { rm -f "$$f.tmp"; exit 1; }; done\n' '$(ZIG_BIN)' > $(TOOLCHAIN_DIR)/strip
 	chmod +x $(TOOLCHAIN_DIR)/cc $(TOOLCHAIN_DIR)/ar $(TOOLCHAIN_DIR)/ranlib $(TOOLCHAIN_DIR)/strip
 
 $(CC): $(TOOLCHAIN_DIR)/cc
